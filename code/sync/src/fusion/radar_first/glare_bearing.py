@@ -62,8 +62,17 @@ pairs = load_pairs(); cal = load_calib()
 ci = cal["color_intrinsics"]; C2L = np.array(cal["camera_to_lidar_auto"]); Rc2l = C2L[:3, :3]
 R2L = np.array(cal["radar_to_lidar_auto"])
 fx, fy, cx, cy = ci["fx"], ci["fy"], ci["cx"], ci["cy"]; H, W = ci["height"], ci["width"]
-bag_ts = np.load(CIDX)["color_bag_ts_ns"]
-imgs = _extract_frames(CAM, DEFAULT_COLOR_TOPIC, [pairs[p]["color_idx"] for p in PAIRS], Path(CACHE), "color", bag_ts)
+if os.path.exists(CAM):
+    bag_ts = np.load(CIDX)["color_bag_ts_ns"]
+    imgs = _extract_frames(CAM, DEFAULT_COLOR_TOPIC, [pairs[p]["color_idx"] for p in PAIRS], Path(CACHE), "color", bag_ts)
+else:                                                    # bag deleted -> use the pre-extracted color jpgs (color_idx-keyed)
+    import cv2
+    _EXT = f"{LOCAL}/camera_extracted/color"
+    imgs = {}
+    for _p in PAIRS:
+        _ci = pairs[_p]["color_idx"]; _im = cv2.imread(f"{_EXT}/{_ci:06d}.jpg")
+        if _im is not None: imgs[_ci] = cv2.cvtColor(_im, cv2.COLOR_BGR2RGB)
+    print(f"[cam] bag missing -> loaded {len(imgs)} pre-extracted jpgs from {_EXT}", flush=True)
 det = RadarDetector(processing="legacy")             # all returns; ego-Doppler splits moving/static below
 src = LidarSource()
 
