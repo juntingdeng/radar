@@ -67,7 +67,9 @@ boxes (right). The raised boxes land on the correct lidar clusters and radar ret
 time-sync *and* both extrinsics are right — so the labeling video doubles as a continuous
 end-to-end check of stages 1–3:
 
-![labeling run, 1-min clip](docs/img/labeling_clip.gif)
+<p align="center">
+  <img src="docs/img/labeling_clip.gif" height="256" alt="labeling run, 1-min clip">
+</p>
 
 (Full video: `res/2026.05.08/17-34-27/label_video_prop_cam_s1.mp4`; single-frame example with
 prediction overlays: `docs/img/labeling_2d.jpg`.)
@@ -77,7 +79,9 @@ prediction overlays: `docs/img/labeling_2d.jpg`.)
 Benchmark scenes in BEV (cycling): raw lidar points (grey), GT (red dashed), per-sensor
 proposals (camera amber · lidar green · radar blue), fused output (teal, with scores):
 
-![fused BEV scenes](docs/img/fusion_bev.gif)
+<p align="center">
+  <img src="docs/img/fusion_bev.gif" height="256" alt="fused BEV scenes">
+</p>
 
 ### Temporal spatial memory on a moving window (stage 6)
 
@@ -88,7 +92,11 @@ wedge (orange) swings away while green memory diamonds hold the road it used to 
 rings mark blind GT recovered from memory up to 22 s after last sight. Two limited-FOV sensors
 + memory reach WORLD recall 0.74 vs 0.64 for a continuous 360° lidar:
 
-![memory window, full clip](docs/img/memory_clip.gif)
+<p align="center">
+<img src="docs/img/temp_mem_illus_polished.png" height="230" alt="temparal window">
+  &nbsp;&nbsp;
+  <img src="docs/img/temp_mem.gif" height="230" alt="memory window, full clip">
+</p>
 
 Source clips and stills: `win_*/odometry_viz/` (V7 odometry flipbook, M7/M8 memory flipbooks).
 

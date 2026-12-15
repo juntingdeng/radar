@@ -29,6 +29,8 @@
 *.npz
 *_cache/
 **/*_cache/
+# late_fusion derived detection caches (rebuilt by fusion.build_frcnn_dets + `camlidar_channel_detector.py cache`)
+code/sync/src/fusion/late_fusion/cache/
 code/sync/res/
 *.json
 code/sync/data/
@@ -42,3 +44,16 @@ code/sync/data/
 !code/sync/docs/**
 !code/sync/src/fusion/late_fusion/split.json
 !code/sync/src/fusion/late_fusion/pack_day_convention.json
+*.log
+*.gif
+*.png
+.DS_Store
+*_bak
+*.pt*
+# doc images embedded in READMEs — re-include despite the blanket *.png/*.gif/*.jpg ignores above (last match wins).
+# NOTE: preview.gif (11M, not embedded) stays ignored; temp_mem.gif compressed 67M->4.3M (480px/8fps) to be committable.
+!code/sync/docs/img/temp_mem_illus_polished.png
+!code/sync/docs/img/temp_mem.gif
+!code/sync/src/fusion/late_fusion/eval_artifacts/profile_fusion_fig.png
+!code/sync/src/fusion/late_fusion/eval_artifacts/radar_clutter_fig.png
+!code/sync/src/fusion/late_fusion/eval_artifacts/splat_target.png
