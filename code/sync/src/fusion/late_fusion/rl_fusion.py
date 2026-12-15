@@ -15,7 +15,7 @@ Run: python rl_fusion.py      -> prints tables, writes results_rl.json
 """
 import os, json, pickle, collections, numpy as np, torch, torch.nn as nn, torch.nn.functional as F
 import boxes as BX, associate as AS
-from fusion_head import group_feat, train_fusion, score_groups
+from fusion import group_feat, train_fusion, score_groups
 HERE = os.path.dirname(os.path.abspath(__file__)); torch.manual_seed(0); np.random.seed(0)
 
 ACT = [(1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 0), (1, 0, 1), (0, 1, 1), (1, 1, 1)]
@@ -82,8 +82,8 @@ class Policy(nn.Module):
     def forward(self, x): return self.net(x)
 
 if __name__ == "__main__":
-    import data_l2
-    P = pickle.load(open(f"{HERE}/proposals_l2.pkl", "rb")); frames = P["frames"]
+    import data as data_l2
+    P = pickle.load(open(os.path.join(HERE, "eval_artifacts", "proposals", os.path.basename(os.environ.get("LF_PROPOSALS", "proposals_l2.pkl"))), "rb")); frames = P["frames"]
     trp = data_l2.load_split()                          # canonical split (split.json)
     raw = {f"{f['cls']}:{f['pid']}": f for f in data_l2.load_frames()}
     X = np.array([probes(raw[fr["fid"]]) for fr in frames], np.float32)
@@ -198,5 +198,6 @@ if __name__ == "__main__":
 
     json.dump(dict(rows=rows, actions={c: dict(h) for c, h in hist.items()},
                    missrate={nm: v for nm, v in mm.items()},
-                   lam=LAM, cost=COST.tolist()), open(f"{HERE}/results_rl.json", "w"), indent=1)
-    print(f"\nsaved {HERE}/results_rl.json")
+                   lam=LAM, cost=COST.tolist()),
+              open(os.path.join(HERE, "eval_artifacts", "results", "results_rl.json"), "w"), indent=1)
+    print("\nsaved eval_artifacts/results/results_rl.json")

@@ -12,7 +12,7 @@ Run standalone to (re)calibrate + report:  python pack_day.py
 """
 import os, json, glob
 import numpy as np
-import data_l2
+import data as data_l2
 HERE = os.path.dirname(os.path.abspath(__file__))
 PACKS = [os.path.expanduser("~/CMU/Research/mobile_data_local/benchmark_v1_train"),
          os.path.expanduser("~/CMU/Research/mobile_data_local/benchmark_v1_val")]
@@ -37,10 +37,12 @@ def ra_to_bev(ra, az_sign=1, r_flip=False):
 
 REFNPZ = {"2026.05.08": "day.npz", "2026.05.11": "scenes50.npz"}   # env npz with stored BEVs for validation
 
-def _shards(seq="2026.05.08"):
+def _shards(seq="2026.05.08", split=None):
+    """split=None -> all shards; split='train'|'val' -> only that benchmark split's shards (train__/val__)."""
+    pat = f"{split}__{seq}__*.npz" if split else f"*__{seq}__*.npz"
     out = []
     for p in PACKS:
-        out += sorted(glob.glob(os.path.join(p, f"*__{seq}__*.npz")))
+        out += sorted(glob.glob(os.path.join(p, pat)))
     return out
 
 def calibrate_conversion(seq="2026.05.08", max_check=8):
@@ -85,15 +87,20 @@ def _convention(seq="2026.05.08"):
             return (c["az_sign"], c["r_flip"])
     return calibrate_conversion(seq)
 
-def pack_frames(seq="2026.05.08", stride=10):
-    """-> training frame dicts from the packs for `seq`, guards applied, L2-benchmark pids deduped."""
+def pack_frames(seq="2026.05.08", stride=10, split=None, l2_guard=True, keep_bev=False, max_pts=None):
+    """-> training frame dicts from the packs for `seq`. split=None reads every shard (train+val);
+    split='train'|'val' restricts to that benchmark split (train-only for a clean held-out val).
+    l2_guard=True (default) drops the L2-benchmark pids + a band around L2 TEST pids (the old L2-centric
+    recipe); l2_guard=False keeps every labelled pid in `split` (the pure full-benchmark recipe)."""
     az, rf = _convention(seq)
-    trp = data_l2.load_split()
     import pickle
-    P = pickle.load(open(os.path.join(HERE, "proposals_l2.pkl"), "rb"))
     pref = seq[5:7] + seq[8:10]
-    l2_pids = {f["pid"] for f in P["frames"] if f["seq"] == seq}
-    test_pids = sorted(p for p in l2_pids if p not in trp)
+    l2_pids = set(); test_pids = []
+    if l2_guard:
+        trp = data_l2.load_split()
+        P = pickle.load(open(os.path.join(HERE, "eval_artifacts", "proposals", "proposals_l2.pkl"), "rb"))
+        l2_pids = {f["pid"] for f in P["frames"] if f["seq"] == seq}
+        test_pids = sorted(p for p in l2_pids if p not in trp)
     labels = {}
     for p in PACKS:
         for fn in glob.glob(os.path.join(p, "*.json")):
@@ -102,22 +109,27 @@ def pack_frames(seq="2026.05.08", stride=10):
                     if k.startswith(pref): labels.setdefault(k, []).extend(v)
     fa = np.arange(0, 30.0001, 0.1); la = np.arange(-30, 30.0001, 0.1)
     frames = []; skipped = 0
-    for sh in _shards(seq):
+    for sh in _shards(seq, split):
         z = np.load(sh, allow_pickle=True)
         ids = [str(x) for x in z["ids"]]
-        for li in range(0, len(ids), stride):
+        L = z["lidar"]; R = z["radar_ra"]                  # load npz members ONCE per shard -- indexing z["lidar"][li]
+        for li in range(0, len(ids), stride):              # inside the loop re-decompresses the whole array (515x slower)
             sid = ids[li]; pid = int(sid.split("_")[1])
             if pid in l2_pids or any(abs(pid - t) <= GUARD for t in test_pids):
                 skipped += 1; continue
             gt = data_l2._gt_for(sid, labels)
             if not gt: continue
-            lid = z["lidar"][li].astype(np.float32)
+            lid = L[li].astype(np.float32)
+            if max_pts and len(lid) > max_pts:            # cap points for memory (full-benchmark has 1000s of frames)
+                lid = lid[np.random.default_rng(pid).choice(len(lid), max_pts, replace=False)]
             if lid.shape[1] == 3:
                 lid = np.concatenate([lid, np.ones((len(lid), 1), np.float32)], 1)
-            bev = ra_to_bev(z["radar_ra"][li].astype(np.float32), az, rf)
-            frames.append(dict(pid=pid, fid=f"extra:{seq}:{pid}", cls=f"extra_{pref}", seq=seq,
-                               lidar_pts=lid, radar_pts=data_l2.radar_points(bev, la, fa),
-                               union_gt=data_l2._union(gt)))
+            bev = ra_to_bev(R[li].astype(np.float32), az, rf)
+            fr = dict(pid=pid, fid=f"extra:{seq}:{pid}", cls=f"extra_{pref}", seq=seq,
+                      lidar_pts=lid, radar_pts=data_l2.radar_points(bev, la, fa),
+                      union_gt=data_l2._union(gt))
+            if keep_bev: fr.update(radar_bev=bev, fa=fa, la=la)   # for evidence_grids (fusion) at eval time
+            frames.append(fr)
         z.close()
         print(f"  {os.path.basename(sh)}: {len(frames)} frames so far", flush=True)
     print(f"pack_frames[{seq}]: {len(frames)} frames (stride {stride}; {skipped} skipped by guard/dedup)")

@@ -50,6 +50,34 @@ class VoxelDetector(nn.Module):
         ls = self.lmin + (torch.arange(self.W) + 0.5) * self.cell
         return fs, ls
 
+class RadarBEVNet(nn.Module):
+    """2D-BEV radar detector: same backbone + center head + decode() as VoxelDetector, but the input is the DENSE
+    radar BEV power raster on the grid (in_ch, H, W) instead of sparse CFAR points. A 1x1->3x3 conv stem replaces
+    the scatter-max PointNet (matched capacity, so this is a representation test: dense power field vs thresholded
+    points). Interface-identical to VoxelDetector (forward(x)->(5,H,W), cell_centers()), so decode() and
+    build_target() work unchanged."""
+    def __init__(self, in_ch=1, feat=32, grid=GRID, cell=CELL):
+        super().__init__()
+        self.fmin, self.fmax, self.lmin, self.lmax = grid; self.cell = cell
+        self.H = int(round((self.fmax - self.fmin) / cell)); self.W = int(round((self.lmax - self.lmin) / cell))
+        self.stem = nn.Sequential(nn.Conv2d(in_ch, feat, 3, 1, 1), nn.BatchNorm2d(feat), nn.ReLU())
+        self.backbone = nn.Sequential(                                   # identical to VoxelDetector.backbone
+            nn.Conv2d(feat, feat, 3, 1, 1), nn.BatchNorm2d(feat), nn.ReLU(),
+            nn.Conv2d(feat, feat, 3, 1, 1), nn.BatchNorm2d(feat), nn.ReLU(),
+            nn.Conv2d(feat, feat, 3, 1, 1), nn.BatchNorm2d(feat), nn.ReLU())
+        self.head = nn.Conv2d(feat, 1 + 4, 1)                            # objectness logit + (dx, dy, w, l)
+        self.feat = feat
+
+    def forward(self, raster):
+        """raster: (in_ch, H, W) tensor (dense radar BEV power on GRID). -> (5, H, W)."""
+        x = raster.unsqueeze(0) if raster.dim() == 3 else raster         # (1, in_ch, H, W)
+        return self.head(self.backbone(self.stem(x)))[0]
+
+    def cell_centers(self):
+        fs = self.fmin + (torch.arange(self.H) + 0.5) * self.cell
+        ls = self.lmin + (torch.arange(self.W) + 0.5) * self.cell
+        return fs, ls
+
 @torch.no_grad()
 def decode(model, out, score_thr=0.3, topk=20, nms_thr=0.2):
     """Dense head -> BEV boxes [fmin,lmin,fmax,lmax] + scores. dx,dy are centre offsets within the cell (in m);
@@ -69,7 +97,7 @@ def decode(model, out, score_thr=0.3, topk=20, nms_thr=0.2):
     return bx[kp], sc[kp]
 
 if __name__ == "__main__":
-    import data_l2
+    import data as data_l2
     fr = data_l2.load_frames(("night_clean",))[:2]
     lidar = VoxelDetector(in_ch=4); radar = VoxelDetector(in_ch=3)
     for f in fr:

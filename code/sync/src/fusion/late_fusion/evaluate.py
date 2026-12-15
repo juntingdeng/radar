@@ -21,7 +21,7 @@ if __name__ == "__main__":
 
 # ===================== BEV single-detector (was eval_bev_single.py) =====================
 import numpy as np, torch
-import data_l2, boxes as BX
+import data as data_l2, boxes as BX
 from voxel_detector import VoxelDetector, decode
 HERE = os.path.dirname(os.path.abspath(__file__))
 if _CMD == "bev":                                   # section parses argv only when selected
@@ -45,7 +45,7 @@ def signal_in(f, box):
     return int(m.sum()), int(m.sum()) >= 1
 
 def bev_main():
-    ck = torch.load(f"{HERE}/detectors_l2.pt", map_location="cpu")
+    ck = torch.load(f"{HERE}/checkpoints/detectors_l2.pt", map_location="cpu")
     model = VoxelDetector(in_ch=IN_CH[MOD]); model.load_state_dict(ck[MOD]); model.eval()
     frames = data_l2.load_frames((COND,))
     trp = data_l2.load_split()
@@ -126,7 +126,7 @@ def bev_main():
 # ===================== CAM 2D (was eval2d_cam.py) =====================
 import csv, json
 import numpy as np, cv2, torch
-import camera_detector as CD, camera_proposals as CP, boxes as BX
+import camera_detector as CD, boxes as BX
 HERE = os.path.dirname(os.path.abspath(__file__))
 CODE = os.path.abspath(os.path.join(HERE, "..", "..", "..", ".."))
 RES = os.path.join(CODE, "sync", "res", "2026.05.08", "17-34-27")
@@ -176,7 +176,7 @@ def cam2d_main():
           f"train {len(splits[1][2])} frames (stride {tr_stride} of {len(lab_tr)}); "
           f"GT = native bbox_xyxy first, BEV reprojection fallback")
     heads, z0 = None, None
-    ck = os.path.join(HERE, "camera_detr_dayfull.pt")
+    ck = os.path.join(HERE, "checkpoints", "camera_detr_dayfull.pt")
     if os.path.exists(ck):
         d = torch.load(ck, map_location="cpu")
         heads = CD.DetrHeads(); heads.load_state_dict(d["heads"]); heads.eval(); z0 = d["z0"]
@@ -214,7 +214,7 @@ def cam2d_main():
             B2 = [c["bbox2d"] for c in kept]
             scores = {"zeroshot": [c["score"] for c in kept]}
             if heads is not None:
-                depth = CP.aligned_depth(SEQ, pairs[p])
+                depth = CD.aligned_depth(SEQ, pairs[p])
                 with torch.no_grad():
                     scores["trained"] = [float(torch.sigmoid(heads(torch.tensor(c["q"][None]),
                         torch.tensor(np.array([CD.geom_feat(c["bbox2d"], c["score"], c["label"], (H, W),
@@ -290,7 +290,7 @@ def cam2d_main():
 # ===================== L2 system ladder (was eval_l2.py) =====================
 import os, sys, pickle, numpy as np, collections
 import boxes as BX, associate as AS
-from fusion_head import group_feat, train_fusion, score_groups, BASE_DIM
+from fusion import group_feat, train_fusion, score_groups, BASE_DIM
 def l2_main():
     HERE = os.path.dirname(os.path.abspath(__file__))
     # Per-class BEV match radius (m): 2 m fits car scale + the ~1-2 m cross-modal localisation error, but is a different
@@ -300,12 +300,20 @@ def l2_main():
     SWEEP = (0.25, 0.5, 1.0, 2.0)   # mAP radius multipliers -> cars 0.5/1/2/4 m, persons 0.25/0.5/1/2 m (nuScenes-style)
     CONDS = ["night_clean", "night_glare", "day_clean", "day_smoke"]; MODS = ["cam", "lidar", "radar"]
 
-    import data_l2
-    P = pickle.load(open(f"{HERE}/proposals_l2.pkl", "rb")); frames = P["frames"]
-    train_pids = data_l2.load_split()                       # canonical split (split.json), not the pkl copy
+    import data as data_l2
+    def _opt(name, default=None):                           # pop `--name value` from sys.argv
+        if name in sys.argv:
+            i = sys.argv.index(name); v = sys.argv[i + 1]; del sys.argv[i:i + 2]; return v
+        return default
+    pkl = _opt("--proposals", os.environ.get("LF_PROPOSALS", "proposals_l2.pkl"))   # any proposals_*.pkl
+    eval_split = _opt("--eval-split", "test")               # test (default) | train (in-sample diagnostic)
+    pkl_path = pkl if os.path.isabs(pkl) else os.path.join(HERE, "eval_artifacts", "proposals", os.path.basename(pkl))
+    P = pickle.load(open(pkl_path, "rb")); frames = P["frames"]
+    train_pids = set(P.get("train_pids") or data_l2.load_split())   # the split the proposals were BUILT with
     te = [f for f in frames if f["pid"] not in train_pids]
     tr = [f for f in frames if f["pid"] in train_pids]
-    print(f"L2 eval: {len(frames)} frames (train {len(tr)} / test {len(te)}), cam backend = {P['backend']}")
+    print(f"L2 eval [{os.path.basename(pkl_path)}, split={eval_split}]: {len(frames)} frames "
+          f"(train {len(tr)} / test {len(te)}), cam backend = {P['backend']}")
 
     def gt_info(fr):
         """-> (G (n,4) union-GT boxes, R (n,) per-class match radii)."""
@@ -398,6 +406,7 @@ def l2_main():
         aps = [ap_of(*((pooled, ngt) if m == 1.0 else pool(m))) for m in SWEEP]
         return dict(precision=round(prec, 3), recall=round(rec, 3), f1=round(f1, 3),
                     AP=round(float(ap_of(pooled, ngt)), 3), mAP=round(float(np.nanmean(aps)), 3),
+                    aps=[round(float(x), 3) for x in aps],   # per-threshold AP (car-equiv 0.5/1/2/4 m)
                     ate=round(ate, 2), ase=round(ase, 2), n=ngt)
 
     def single_dets(m):
@@ -432,6 +441,7 @@ def l2_main():
     Xtr, ytr = group_dataset(tr)
     head = train_fusion(Xtr, ytr)                       # 17-d: confidences + agreement + size + raw evidence
     print(f"fusion head trained on {len(ytr)} train groups ({int(ytr.sum())} positive), feat dim {Xtr.shape[1]}")
+    if eval_split == "train": te = tr                   # in-sample diagnostic: report on the TRAIN frames (head still trained on tr)
     def learned_dets(fr, h=None, dims=None):
         gs = groups_of(fr)
         if not gs: return np.zeros((0, 4)), np.zeros((0,))
@@ -485,6 +495,52 @@ def l2_main():
         d = detect_metrics(te, fn); res[nm] = d
         print(f"{nm:16s} {d['precision']:5.2f} {d['recall']:5.2f} {d['f1']:5.2f} {d['AP']:5.2f} "
               f"{d['mAP']:5.2f} {d['ate']:5.2f} {d['ase']:5.2f}")
+    # ---- nuScenes-style AP-by-distance breakdown: the strict bin (@0.5/1 m) is a DEPTH test cam+radar fails; the
+    #      operational bin (@4 m) tolerates the 2-3 m longitudinal error -> shows WHERE the mAP is lost (all in range). ----
+    print("\n=== AP by distance threshold (nuScenes-style; car-equivalent m, person at half radius) ===")
+    print(f"{'policy':16s} {'@0.5m':>6s} {'@1m':>6s} {'@2m':>6s} {'@4m':>6s} {'mAP':>6s}")
+    for nm, _ in policies:
+        a = res[nm].get("aps", [float('nan')] * 4)
+        print(f"{nm:16s} " + " ".join(f"{x:6.2f}" for x in a) + f" {res[nm]['mAP']:6.2f}")
+    # ---- RADAR by range zone: the radar BEV fan ends at ~25 m, so GT beyond it has NO radar cells -- a blind
+    #      zone exactly like the camera FOV. Split the radar policy's P/R/AP on GT/det Euclidean range. ----
+    RADAR_RANGE_M = 25.0
+    def _zap(pooled, ngt):                                  # VOC AP (== ap_of) over a (score, tp, ...) pool
+        if not ngt or not pooled: return 0.0
+        tp = ap = 0
+        for i, (sc, t, *_) in enumerate(sorted(pooled, key=lambda x: -x[0]), 1):
+            if t: tp += 1; ap += tp / i
+        return ap / ngt
+    _rget = single_dets("radar"); _Z = {"in": [[], 0], "out": [[], 0]}
+    for fr in te:
+        G, Rr = gt_info(fr); b, s = _rget(fr)
+        gr = np.hypot((G[:, 0] + G[:, 2]) / 2, (G[:, 1] + G[:, 3]) / 2) if len(G) else np.zeros(0)
+        br = np.hypot((b[:, 0] + b[:, 2]) / 2, (b[:, 1] + b[:, 3]) / 2) if len(b) else np.zeros(0)
+        gin = gr <= RADAR_RANGE_M; bin_ = br <= RADAR_RANGE_M
+        for z, gm, bm in (("in", gin, bin_), ("out", ~gin, ~bin_)):
+            rr, nn = match_frame(b[bm], s[bm], G[gm], Rr[gm], 1.0)
+            _Z[z][0] += rr; _Z[z][1] += nn
+    print(f"\n=== RADAR by RANGE zone — blind zone beyond {RADAR_RANGE_M:.0f} m (radar fan limit; analogous to the camera FOV) ===")
+    print(f"{'zone':10s} {'n_GT':>5s} {'P':>6s} {'R':>6s} {'AP':>6s}")
+    _allp = []; _alln = 0
+    for z, lbl in (("in", "in-range"), ("out", "out-range")):
+        pl, ng = _Z[z]; tp = sum(t for _, t, _, _ in pl); nd = len(pl)
+        print(f"{lbl:10s} {ng:>5d} {(tp/nd if nd else 0):>6.2f} {(tp/ng if ng else 0):>6.2f} {_zap(pl, ng):>6.2f}")
+        _allp += pl; _alln += ng
+    _tp = sum(t for _, t, _, _ in _allp); _nd = len(_allp)
+    print(f"{'all':10s} {_alln:>5d} {(_tp/_nd if _nd else 0):>6.2f} {(_tp/_alln if _alln else 0):>6.2f} {_zap(_allp, _alln):>6.2f}")
+
+    if os.environ.get("LF_PR_DUMP"):                        # env-gated: dump per-policy (score,tp)+ngt for PR plotting
+        dump = {}
+        for nm, fn in policies:
+            pooled = []; ngt = 0
+            for fr in te:
+                b, s = fn(fr); G, R = gt_info(fr)
+                r, n = match_frame(b, s, G, R, 1.0); pooled += r; ngt += n
+            dump[nm] = dict(pooled=[(float(x[0]), int(x[1])) for x in pooled], ngt=int(ngt))
+        pickle.dump(dump, open(os.environ["LF_PR_DUMP"], "wb"))
+        print(f"PR dump -> {os.environ['LF_PR_DUMP']}")
+
     print("\n=== MISS RATE by condition — FUSION policies (union GT with no emitted detection within radius) ===")
     def covered(fr, get_dets):
         b, s = get_dets(fr); G, R = gt_info(fr)
@@ -511,12 +567,13 @@ def l2_main():
     if VIZN:
         import matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt
         from matplotlib.patches import Rectangle
-        import data_l2
+        import data as _dmod
+        _D = _dmod.variant(P.get("dataset", "data_l2"))       # raw points come from the pkl's own dataset
         VIZDIR = f"{HERE}/eval_l2_viz"; os.makedirs(VIZDIR, exist_ok=True)
         COLS = {"cam": "#B05A1E", "lidar": "#2E6E45", "radar": "#3A5CA8"}
         sel = te[::max(1, len(te) // VIZN)]
         want = {f["fid"] for f in sel}
-        raw_pts = {f["fid"]: f["lidar_pts"] for f in data_l2.load_frames() if f["fid"] in want}
+        raw_pts = {f["fid"]: f["lidar_pts"] for f in _D.load_frames() if f["fid"] in want}
         def rect(ax, b, **kw):                                   # BEV box [f0,l0,f1,l1] -> (x=lat, y=fwd)
             ax.add_patch(Rectangle((b[1], b[0]), b[3] - b[1], b[2] - b[0], fill=False, **kw))
         for fr in sel:
@@ -544,11 +601,14 @@ def l2_main():
         print(f"BEV visualisations: {VIZDIR}/ ({len(sel)} test frames; run `python eval_l2.py 0` to skip)")
 
     import json
+    stem = os.path.basename(pkl_path).replace("proposals", "results").replace(".pkl", "")
+    if eval_split == "train": stem += "_trainsplit"
+    outp = os.path.join(HERE, "eval_artifacts", "results", f"{stem}.json")
     json.dump(dict(missrate={m: {c: (rec[m][c][0], rec[m][c][1]) for c in CONDS} for m in MODS},
                    fusion_missrate=fus_miss, cam_coverable=cam_cov,
                    recoverability={m: recov[m] for m in MODS}, detection=res),
-              open(f"{HERE}/results_l2.json", "w"), indent=1)
-    print(f"\nsaved {HERE}/results_l2.json")
+              open(outp, "w"), indent=1)
+    print(f"\nsaved {outp}")
 
 # ===================== CLI =====================
 if _CMD == "bev": bev_main()

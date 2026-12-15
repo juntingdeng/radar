@@ -1,5 +1,4 @@
-"""Temporal-memory WINDOW pipeline -- one file, subcommands (merged from window_odometry /
-window_detect / window_memory / window_compare / memory_codec).
+"""Temporal-memory WINDOW pipeline -- one file, subcommands + shared helpers + belief-codec eval.
 
   python window.py odometry <win> [viz]       lidar odometry: point-to-line ICP + deskew + keyframes
                                               + validation suite V1-V7 -> <win>/odometry.npz
@@ -8,11 +7,18 @@ window_detect / window_memory / window_compare / memory_codec).
                                               writes) + locked-metric report (+ M7 flipbook)
   python window.py compare  <win>             6 sensor suites through the identical bank
                                               (WC_VIZ=<suite> renders the M8 flipbook)
-  python window.py codec    <win> [jscc|qam|awgn]    belief codec: compression table, bit-flip,
-                                              fixed-16QAM ablation, analog AWGN channel
+  python window.py codec    <win> [jscc|qam|awgn|diag|gtmem|prcurve]    belief codec: compression
+                                              table, bit-flip, fixed-16QAM ablation, analog AWGN channel,
+                                              reviewer diagnostics (route-split / GT-in-memory / PR curves)
 
 Windows live under ~/CMU/Research/mobile_data_local/multiview_v1/0508/win_*; each needs
 sensors.npz (extraction) first, then odometry -> detect -> memory/compare/codec.
+
+Single-file merge of the former window_core (shared helpers: odometry/ICP, memory bank, compare_run,
+belief codec primitives) + window_eval (codec_main/codec_study/CODEC_STUDIES + reviewer diagnostics) +
+window.py (CLI commands). EMIT_HOOK / GT_WRITE are module globals that compare_run observes; the eval
+helpers mutate them via `C` (a self-reference to this module), so a pass-through/codec hook can intercept
+every emission.
 """
 import os, sys, json, csv, pickle, numpy as np, torch, torch.nn as nn
 from scipy.spatial import cKDTree
@@ -21,6 +27,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 torch.manual_seed(0); np.random.seed(0)
 MV = os.path.expanduser("~/CMU/Research/mobile_data_local/multiview_v1/0508")
+C = sys.modules[__name__]      # self-reference: the eval helpers set C.EMIT_HOOK / C.GT_WRITE on THIS module
 
 def rot(a):
     c, s = np.cos(a), np.sin(a)
@@ -127,7 +134,7 @@ def load_labels():
 
 def gt_centres(lab, pid):
     sys.path.insert(0, HERE)
-    import data_l2
+    import data as data_l2
     for d in (0, 1, -1):
         key = f"0508_{pid + d:06d}"
         if key in lab:
@@ -137,6 +144,827 @@ def gt_centres(lab, pid):
     return np.zeros((0, 2)), []
 
 # ---------------- main build ----------------
+
+# ===================== MEMORY (was window_memory.py) =====================
+
+HALF_FOV = np.radians(34.0); RMAX = 30.0
+TAU_S, TAU_M, EMIT, ASSOC = 30.0, 1.5, 0.25, 1.5
+WRITE_RMAX = 12.0      # trust gate: cam localises 0.7-0.9 m inside 12 m but 3.7-7.6 m beyond 18 m
+TRI_ON = False         # exit-sweep triangulation: TESTED AND REJECTED on win_8825-9175 -- the bearing
+                       # diversity needed for the solve appears exactly while the 2D box clips at the
+                       # image border (centre biased inward, bias grows through the sweep) -> 4 promoted
+                       # entries, placement p50 4.8 m, ghosts +3/frame, recall unchanged. Keep for scenes
+                       # where objects CROSS the wedge interior instead of exiting through the edge.
+TRI_MIN_RAYS, TRI_MIN_SPREAD, TRI_MAX_RESID = 6, np.radians(8.0), 1.2
+RADAR_XCHK = True      # radar cross-check: far cam det -> radar range along the cam bearing
+                       # (cam bearing ~1 deg accurate + radar range ~cm accurate = certified write)
+XCHK_AZ, XCHK_MINPTS = np.radians(4.0), 2
+XCHK_PERSIST = 1       # TESTED AND REJECTED at 2: true objects give SPARSE certified sightings
+                       # (filtered out) while ghost streams are SYSTEMATIC (cam FP at a wall corner,
+                       # certified every frame by real radar energy) -- persistence selects wrongly.
+XCHK_MINSCORE = 0.0    # score gate TESTED, NO EFFECT: ghost streams are HIGH-score cam FPs on radar-
+                       # reflective structure (walls) -- a camera-side FP problem, not filterable here
+NEG_DECAY = 0.97
+FLOOR = float(__import__('os').environ.get('WC_FLOOR', 0.26))       # per-miss decay, TRUST-ZONE only: measured per-object cam recall can be 13%
+                       # (obj3: 7 hits / 53 in-FOV frames) -- 0.85 killed correct entries between sightings
+WARM = 15.0
+
+def in_fov(pw, pose, yawc):
+    """world point inside the camera wedge at `pose`?"""
+    d = rot(pose[2]).T @ (pw - pose[:2])
+    r = np.hypot(*d)
+    return r <= RMAX and abs((np.arctan2(d[1], d[0]) - yawc + np.pi) % (2 * np.pi) - np.pi) <= HALF_FOV
+
+def radar_range_at(rpts, az_c, r_mono):
+    """radar range along camera bearing az_c, gated by the mono range band; None if no support."""
+    if rpts is None or not len(rpts): return None
+    az = np.arctan2(rpts[:, 1], rpts[:, 0]); rr = np.hypot(rpts[:, 0], rpts[:, 1])
+    m = (np.abs((az - az_c + np.pi) % (2 * np.pi) - np.pi) <= XCHK_AZ) & \
+        (np.abs(rr - r_mono) <= np.maximum(5.0, 0.5 * r_mono)) & (rr > 2.0)
+    if m.sum() < XCHK_MINPTS: return None
+    w = rpts[m, 2] - rpts[m, 2].min() + 1e-3
+    o = np.argsort(rr[m]); cw = np.cumsum(w[o])
+    return float(rr[m][o][np.searchsorted(cw, cw[-1] / 2)])     # power-weighted median range
+
+def tri_solve(rays):
+    """least-squares intersection of 2D rays [(o,d)]; robust re-solve after trimming worst 30%.
+    -> (point, median residual, angular spread) or None if degenerate."""
+    def solve(rs):
+        A = np.zeros((2, 2)); b = np.zeros(2)
+        for o, d in rs:
+            Nm = np.eye(2) - np.outer(d, d)
+            A += Nm; b += Nm @ o
+        if abs(np.linalg.det(A)) < 1e-6: return None
+        return np.linalg.solve(A, b)
+    p0 = solve(rays)
+    if p0 is None: return None
+    res = [float(np.hypot(*((np.eye(2) - np.outer(d, d)) @ (p0 - o)))) for o, d in rays]
+    keep = [r for _, r in sorted(zip(res, rays))][:max(4, int(0.7 * len(rays)))]
+    p1 = solve(keep)
+    if p1 is None: return None
+    res1 = [float(np.hypot(*((np.eye(2) - np.outer(d, d)) @ (p1 - o)))) for o, d in keep]
+    angs = [np.arctan2(d[1], d[0]) for _, d in keep]
+    spread = max(angs) - min(angs)
+    return p1, float(np.median(res1)), float(spread)
+
+
+# ===================== COMPARE (was window_compare.py) =====================
+
+RMAX_EVAL = 30.0
+EMIT_HOOK = None   # optional codec hook applied at EMISSION (the transmit point): f(e, pose, t, sc)
+                   # -> (world_pos, label) possibly reconstructed through a codec, or None to drop
+GT_WRITE = False   # diag upper bound: write GROUND-TRUTH boxes to the bank instead of detector proposals
+                   # (isolates the memory mechanism from detection/labels -- reviewer's GT-in-memory test)
+NEG = 0.97
+FLOOR = float(__import__('os').environ.get('WC_FLOOR', 0.26))
+WGATE = float(__import__('os').environ.get('WC_WGATE', 0.0))    # radar write score gate
+TAU_U = float(__import__('os').environ.get('WC_TAU_U', 30.0))   # persistence for UNCONFIRMED (n<NCONF)
+NCONF = int(__import__('os').environ.get('WC_NCONF', 1))        # confirmations for full tau
+CAM_TRUST = 12.0
+WEDGE = dict(cam=(np.radians(34.0), 30.0), radar=(np.radians(90.0), 25.0), lidar=(np.pi, 30.0))
+
+def voc_ap(bag, npos):
+    """VOC all-point AP from [(score, is_tp)] vs npos GT."""
+    if not bag or npos == 0: return 0.0
+    bag = sorted(bag, key=lambda x: -x[0])
+    tp = np.cumsum([b for _, b in bag]); fp = np.cumsum([1 - b for _, b in bag])
+    rc = tp / npos; pr = tp / np.maximum(tp + fp, 1e-9)
+    pri = np.maximum.accumulate(pr[::-1])[::-1]
+    ap, prev = 0.0, 0.0
+    for k in range(len(rc)):
+        if rc[k] > prev: ap += (rc[k] - prev) * pri[k]; prev = rc[k]
+    return float(ap)
+
+def compare_run(win, only=None):
+    WD = f"{MV}/{win}"
+    P = pickle.load(open(f"{WD}/{os.environ.get('LF_PROPOSALS_WINDOW', 'proposals_window.pkl')}", "rb"))
+    poses = np.load(f"{WD}/odometry.npz")["poses"]
+    import camera_detector as CD, pack_day, data as data_l2
+    cb = CD.geo_calib("2026.05.08"); Tcl = np.array(cb["camera_to_lidar"], float)
+    YAW = dict(cam=float(np.arctan2(Tcl[1, 2], Tcl[0, 2])), radar=0.0, lidar=0.0)
+    t0 = P[0]["t"]; N = len(P)
+    zs = np.load(f"{WD}/sensors.npz", allow_pickle=True)
+    azc, rfc = pack_day._convention("2026.05.08")
+    fa = np.arange(0, 30.0001, 0.1); la = np.arange(-30, 30.0001, 0.1)
+    RPTS = [data_l2.radar_points(pack_day.ra_to_bev(zs["radar_ra"][k].astype(np.float32), azc, rfc),
+                                 la, fa) for k in range(N)]
+
+    def in_wedge(pw, pose, sensor):
+        half, rm = WEDGE[sensor]
+        d = rot(pose[2]).T @ (pw - pose[:2]); r = np.hypot(*d)
+        if r > rm: return False
+        if half >= np.pi - 1e-6: return True
+        return abs((np.arctan2(d[1], d[0]) - YAW[sensor] + np.pi) % (2 * np.pi) - np.pi) <= half
+
+    # live = sensors whose detections count live AND define the suite's FOV;
+    # certify = radar used ONLY to range-certify far cam writes (not live, not FOV)
+    VIZ_CFG = os.environ.get("WC_VIZ", "")                      # set to a suite name to render it
+    frames_viz = []
+    CFG = {"cam":          dict(live=["cam"], certify=False),
+           "radar":        dict(live=["radar"], certify=False),
+           "lidar":        dict(live=["lidar"], certify=False),
+           "camrad-live":  dict(live=["cam", "radar"], certify=False),
+           "camrad-cert":  dict(live=["cam"], certify=True),
+           "camrad-full":  dict(live=["cam", "radar"], certify=True, readgate=["cam"])}
+    print(f"{win}: {N} frames | identical bank/decay/read for all suites\n")
+    print(f"{'suite':<12} {'LIVE':>6} {'BLIND':>6} {'RETRIEVAL':>9} {'WORLD':>6} {'ghosts':>7}   "
+          f"(n in-FOV / blind / known / all)")
+    results = {}
+    for cfg, cc in CFG.items():
+        if only and cfg != only: continue
+        sensors, certify = cc["live"], cc["certify"]
+        readgate = cc.get("readgate", sensors)
+        bank = []
+        S = dict(fov=0, fovh=0, all=0, liv=0, lm=0, bl=0, blm=0, gh=0, qf=0, n1=0, n2=0,
+                 tp=0, fpd=0, tpL=0, fpL=0, tpB=0, fpB=0); apbag = []; apbagL = []; apbagB = []
+        past_known = []
+        for i in range(N):
+            t = P[i]["t"] - t0; pose = poses[i]
+            Rw, pw = rot(pose[2]), pose[:2]
+            suite_fov = lambda g: any(in_wedge(g, pose, sn) for sn in sensors)
+            read_fov = lambda g: any(in_wedge(g, pose, sn) for sn in readgate)
+            in_eval = lambda c: np.hypot(*(c - pw)) <= RMAX_EVAL     # same region the GT is clipped to (line ~985);
+                                                                    # predictions beyond it have no GT to match -> must not be scored as FP
+            live, writes = [], []
+            if "cam" in sensors:
+                for b, sc_, lb in P[i]["props"]["cam"]:
+                    c = Rw @ ctr(b) + pw; live.append((c, lb, sc_))
+                    r_mono = np.hypot(*ctr(b))
+                    if r_mono <= CAM_TRUST:
+                        writes.append((c, sc_, lb))
+                    elif "radar" in sensors or certify:
+                        az_c = np.arctan2(ctr(b)[1], ctr(b)[0])
+                        r_hat = radar_range_at(RPTS[i], az_c, r_mono)
+                        if r_hat is not None:
+                            writes.append((Rw @ (r_hat * np.array([np.cos(az_c), np.sin(az_c)])) + pw,
+                                           sc_, lb))
+            if "radar" in sensors:
+                for b, sc_ in P[i]["props"]["radar"]:
+                    c = Rw @ ctr(b) + pw; live.append((c, "car", sc_))
+                    if sc_ >= WGATE: writes.append((c, sc_, "car"))
+            if "lidar" in sensors:
+                for b, sc_ in P[i]["props"]["lidar"]:
+                    c = Rw @ ctr(b) + pw; live.append((c, "car", sc_)); writes.append((c, sc_, "car"))
+            if GT_WRITE:                                         # upper bound: perfect in-FOV perception
+                live = [(Rw @ ctr(u["box"]) + pw, u.get("label", "car"), 1.0) for u in P[i]["union_gt"]]
+                writes = [(c, 1.0, lb) for c, lb, _ in live]
+            # ---- identical bank update ----
+            for c, sc_, lb in writes:
+                e = next((e for e in bank if np.hypot(*(e["p"] - c)) < ASSOC), None)
+                if e is None:
+                    bank.append(dict(p=c.copy(), p0=c.copy(), s=sc_, lb=lb, last=t, disp=0.0, n=1))
+                else:
+                    e["p"] = 0.7 * e["p"] + 0.3 * c
+                    e["s"] = max(e["s"], sc_); e["last"] = t; e["n"] += 1
+                    e["disp"] = max(e["disp"], float(np.hypot(*(e["p"] - e["p0"]))))
+            for e in bank:                                      # identical negative evidence
+                trust_here = suite_fov(e["p"]) and (
+                    "radar" in sensors or "lidar" in sensors or
+                    np.hypot(*(rot(pose[2]).T @ (e["p"] - pw))) <= CAM_TRUST)
+                if trust_here and not any(np.hypot(*(e["p"] - c)) < ASSOC for c, _, _ in live):
+                    e["s"] *= NEG
+                    if e["n"] >= 4: e["s"] = max(e["s"], FLOOR)
+            bank = [e for e in bank if e["s"] > 0.12]
+            past_known += [c for c, _, _ in live] + [c for c, _, _ in writes]
+            mem = []                                            # identical gated read
+            for e in bank:
+                tau = TAU_M if e["disp"] > 1.2 else (TAU_S if e["n"] >= NCONF else TAU_U)
+                sc_ = e["s"] * np.exp(-(t - e["last"]) / tau)
+                if sc_ >= EMIT and not any(in_wedge(e["p"], pose, sn) for sn in readgate):
+                    if EMIT_HOOK is None:
+                        mem.append((e["p"], e["lb"], sc_))
+                    else:
+                        out = EMIT_HOOK(e, pose, t, sc_)
+                        if out is not None: mem.append((out[0], out[1], sc_))
+            if cfg == VIZ_CFG:                                  # capture EVERY frame (incl. warm-up)
+                ncam = len(P[i]["props"]["cam"]) if "cam" in sensors else 0
+                camL = [c for c, _, _ in live[:ncam]]
+                radL = [c for c, _, _ in live[ncam:]]
+                gv = []
+                for u in P[i]["union_gt"]:
+                    gc = Rw @ ctr(u["box"]) + pw
+                    if np.hypot(*(rot(pose[2]).T @ (gc - pw))) <= RMAX_EVAL: gv.append(gc)
+                rec = [] if t < WARM else [g for g in gv if not in_wedge(g, pose, "cam")
+                     and any(np.hypot(*(g - c)) <= 2.0 for c, _, _ in mem)]
+                frames_viz.append((i, camL, radL, [c for c, _, _ in mem], gv, rec, t < WARM))
+            if not P[i]["union_gt"]: continue   # score every suite on ALL frames (no warmup skip); memory only ever ADDS to live
+            S["qf"] += 1
+            gts = []; gfov = []; gbl = []
+            for u in P[i]["union_gt"]:
+                gc = Rw @ ctr(u["box"]) + pw
+                if np.hypot(*(rot(pose[2]).T @ (gc - pw))) > RMAX_EVAL: continue
+                rad = radius_of(u["label"])
+                h_l = any(np.hypot(*(gc - c)) <= rad for c, _, _ in live)
+                h_m = any(np.hypot(*(gc - c)) <= rad for c, _, _ in mem)
+                gts.append((gc, rad))
+                S["all"] += 1; S["liv"] += h_l; S["lm"] += (h_l or h_m)
+                if suite_fov(gc): S["fov"] += 1; S["fovh"] += h_l; gfov.append((gc, rad))
+                if not in_wedge(gc, pose, "cam"):               # STANDARD blind zone (cam wedge)
+                    S["bl"] += 1; S["blm"] += h_m; gbl.append((gc, rad))
+                    if any(np.hypot(*(gc - c)) <= 2.5 for c in past_known):
+                        S["n1"] += 1; S["n2"] += h_m
+            for c, _, _ in mem:
+                if in_eval(c) and not any(np.hypot(*(c - g)) <= 2.5 for g, _ in gts): S["gh"] += 1
+            # ---- prediction-side scoring (precision / F1 / AP): live U memory, greedy by score ----
+            # predictions clipped to RMAX_EVAL (the GT region): an emission that has receded past the eval
+            # range has no GT to match and must NOT be charged as a false positive (region-match fix).
+            preds = sorted([(p_sc, c) for c, _, p_sc in live if in_eval(c)] +
+                           [(p_sc, c) for c, _, p_sc in mem if in_eval(c)],
+                           key=lambda x: -x[0])
+            used = np.zeros(len(gts), bool)
+            for p_sc, c in preds:
+                bj, bd = -1, 1e9
+                for j, (g, rad) in enumerate(gts):
+                    if used[j]: continue
+                    d = np.hypot(*(c - g))
+                    if d <= rad and d < bd: bd, bj = d, j
+                if bj >= 0:
+                    used[bj] = True; S["tp"] += 1; apbag.append((p_sc, 1))
+                else:
+                    S["fpd"] += 1; apbag.append((p_sc, 0))
+            # ---- per-ZONE precision/AP: LIVE (live dets in suite FOV vs FOV GT), BLIND (mem dets vs blind GT) ----
+            for pz, gz, apb, kk in [([(s, c) for c, _, s in live if suite_fov(c) and in_eval(c)], gfov, apbagL, "L"),
+                                    ([(s, c) for c, _, s in mem if not in_wedge(c, pose, "cam") and in_eval(c)], gbl, apbagB, "B")]:
+                uz = np.zeros(len(gz), bool)
+                for p_sc, c in sorted(pz, key=lambda x: -x[0]):
+                    bj, bd = -1, 1e9
+                    for j, (g, rad) in enumerate(gz):
+                        if uz[j]: continue
+                        d = np.hypot(*(c - g))
+                        if d <= rad and d < bd: bd, bj = d, j
+                    if bj >= 0: uz[bj] = True; S["tp" + kk] += 1; apb.append((p_sc, 1))
+                    else: S["fp" + kk] += 1; apb.append((p_sc, 0))
+
+        S["prec"] = S["tp"] / max(1, S["tp"] + S["fpd"])
+        rec_w = S["lm"] / max(1, S["all"])
+        S["f1"] = 2 * S["prec"] * rec_w / max(1e-9, S["prec"] + rec_w)
+        S["ap"] = voc_ap(apbag, S["all"])
+        S["apL"] = voc_ap(apbagL, S["fov"]); pL = S["tpL"] / max(1, S["tpL"] + S["fpL"]); rL = S["fovh"] / max(1, S["fov"])
+        S["precL"], S["f1L"] = pL, 2 * pL * rL / max(1e-9, pL + rL)
+        S["apB"] = voc_ap(apbagB, S["bl"]); pB = S["tpB"] / max(1, S["tpB"] + S["fpB"]); rB = S["blm"] / max(1, S["bl"])
+        S["precB"], S["f1B"] = pB, 2 * pB * rB / max(1e-9, pB + rB)
+        S["apbag"] = apbag; S["apbagL"] = apbagL; S["apbagB"] = apbagB   # raw bags, for pooling across windows
+        results[cfg] = S
+        rtr = f"{S['n2']/S['n1']:>9.2f}" if S["n1"] else f"{'--':>9}"
+        bld = f"{S['blm']/S['bl']:>6.2f}" if S["bl"] else f"{'--':>6}"
+        print(f"{cfg:<12} {S['fovh']/max(1,S['fov']):>6.2f} {bld} {rtr} "
+              f"{S['lm']/max(1,S['all']):>6.2f} {S['gh']/max(1,S['qf']):>7.2f} | "
+              f"P {S['prec']:.2f} F1 {S['f1']:.2f} AP {S['ap']:.2f}   "
+              f"({S['fov']}/{S['bl']}/{S['n1']}/{S['all']})")
+        print(f"{'':<12}   AP/P/F1 by zone   LIVE {S['apL']:.2f}/{S['precL']:.2f}/{S['f1L']:.2f}"
+              f"   BLIND {S['apB']:.2f}/{S['precB']:.2f}/{S['f1B']:.2f}"
+              f"   WORLD {S['ap']:.2f}/{S['prec']:.2f}/{S['f1']:.2f}")
+
+    if VIZ_CFG and frames_viz:
+        render(win, frames_viz, poses, YAW["cam"], VIZ_CFG)
+    return results
+
+def render(win, FV, poses, yawc, tag):
+    import matplotlib; matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import tempfile, subprocess, shutil
+    WD = f"{MV}/{win}"
+    zs = np.load(f"{WD}/sensors.npz", allow_pickle=True)
+    pids = zs["pids"]
+    N = len(poses)
+    M = np.vstack([prep(zs["lidar"][k]) @ rot(poses[k, 2]).T + poses[k, :2]
+                   for k in range(0, N, 4)])[::2]
+    VD = f"{WD}/odometry_viz"; os.makedirs(VD, exist_ok=True)          # all window viz in ONE folder
+    td = tempfile.mkdtemp(prefix="cmpflip_")
+    best = max(FV, key=lambda f: len(f[5]))
+    first_q = next(f for f in FV if not f[6])
+    stills = {first_q[0]: "M8_S1_first_query", best[0]: "M8_S2_max_recovered", FV[-1][0]: "M8_S3_last"}
+    for n, (i, camL, radL, mem, gts, rec, warm) in enumerate(FV):
+        fig, ax = plt.subplots(figsize=(7.2, 7.2), dpi=105)
+        ax.scatter(M[:, 1], M[:, 0], s=0.15, c="#DDE2E8", lw=0)
+        pose = poses[i]; a0 = pose[2] + yawc
+        for s_ in (-np.radians(34), np.radians(34)):
+            d = rot(a0 + s_) @ [30, 0]
+            ax.plot([pose[1], pose[1] + d[1]], [pose[0], pose[0] + d[0]], color="orange", lw=1.2)
+        th = np.linspace(pose[2] - np.pi / 2, pose[2] + np.pi / 2, 50)
+        ax.plot(pose[1] + 25 * np.sin(th), pose[0] + 25 * np.cos(th),
+                color="blue", lw=.9, alpha=.45, ls="--")
+        ax.plot(poses[:i + 1, 1], poses[:i + 1, 0], "-", color="#C44", lw=1)
+        for g in gts: ax.scatter(g[1], g[0], marker="s", s=90, facecolor="none",
+                                 edgecolor="red", lw=1.3)
+        for c in radL: ax.scatter(c[1], c[0], marker="x", s=26, color="blue", lw=1.2)
+        for c in camL: ax.scatter(c[1], c[0], marker="o", s=30, color="orange")
+        for c in mem: ax.scatter(c[1], c[0], marker="D", s=26, color="green")
+        for g in rec: ax.scatter(g[1], g[0], marker="o", s=240, facecolor="none",
+                                 edgecolor="green", lw=2.2)
+        ax.set_aspect("equal"); ax.invert_xaxis()
+        ax.set_xlim(M[:, 1].max() + 4, M[:, 1].min() - 4)
+        ax.set_ylim(M[:, 0].min() - 4, M[:, 0].max() + 4)
+        ax.set_title(f"{tag}  pid {int(pids[i])}{'  [WARM-UP]' if warm else ''}  |  "
+                     f"orange=cam o+FOV  blue=radar x+FOV  green=memory D/recovered O ({len(rec)})  "
+                     f"red=GT", fontsize=8)
+        fig.savefig(f"{td}/f{n:04d}.jpg")
+        if i in stills: fig.savefig(f"{VD}/{stills[i]}.png", dpi=130)
+        plt.close(fig)
+    out = f"{td}/flipbook_{tag}.mp4"
+    subprocess.run(["ffmpeg", "-y", "-framerate", "10", "-i", f"{td}/f%04d.jpg",
+                    "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "24", out],
+                   check=True, capture_output=True)
+    shutil.copy(out, f"{VD}/M8_flipbook_{tag}.mp4"); shutil.rmtree(td)
+    print(f"viz saved to {VD}", flush=True)
+
+# ===================== CODEC (was memory_codec.py) =====================
+
+DIM = 8
+SPLIT_T = 0.6          # VAE trained on emissions from the first 60% of the window (by time)
+
+def vec_of(e, pose, t, sc):
+    """entry -> normalised 8-d sender-frame vector (what would be serialised)."""
+    d = rot(pose[2]).T @ (e["p"] - pose[:2])
+    veh = 0.0 if e["lb"] in ("person", "bicycle", "motorcycle") else 1.0
+    return np.array([d[0] / 30, d[1] / 30, sc, (t - e["last"]) / 30,
+                     veh, 1.0 - veh, min(e["n"], 10) / 10, min(e["disp"], 3.0) / 3], np.float32)
+
+def devec(v, pose, lb_fallback="car"):
+    d = np.array([v[0], v[1]]) * 30
+    pw = rot(pose[2]) @ d + pose[:2]
+    lb = "car" if v[4] >= v[5] else "person"
+    return pw, lb
+
+W_POS = 4.0            # position dominates downstream matching -> weighted reconstruction
+
+# ===================== channel primitives (quant / BSC / Hamming / 16-QAM) + JSCC/AJSCC codec models =====================
+def _u8(x):   return np.clip(np.round((np.clip(x, -1, 1) + 1) * 127.5), 0, 255).astype(np.uint8)
+def _un8(b):  return b.astype(np.float32) / 127.5 - 1.0
+
+def bsc(bits, pflip, rng): return bits ^ (rng.random(bits.shape) < pflip)
+
+H_G = np.array([[1,1,0,1],[1,0,1,1],[1,0,0,0],[0,1,1,1],[0,1,0,0],[0,0,1,0],[0,0,0,1]], np.uint8)
+H_H = np.array([[1,0,1,0,1,0,1],[0,1,1,0,0,1,1],[0,0,0,1,1,1,1]], np.uint8)
+
+def hamming_enc(nib):  return (H_G @ nib) % 2
+def hamming_dec(cw):
+    syn = (H_H @ cw) % 2
+    pos = syn[0] + 2 * syn[1] + 4 * syn[2]
+    if pos: cw = cw.copy(); cw[pos - 1] ^= 1
+    return cw[[2, 4, 5, 6]]
+
+# 16-QAM modulates the explicit/learned BITS onto the channel (4 bits/symbol, unit avg power, hard demod);
+# the analog code sends z in R^k directly as power-normalised symbols. y = sig + AWGN(sigma). (channel-use
+# budgets per codec are in the CODEC_STUDIES row names, e.g. "16QAM+Ham(8use)".)
+QAM = np.array([-3, -1, 1, 3], np.float32) / np.sqrt(5)         # 2-bit levels, UNIT power per real symbol (= analog E|sym|^2=1)
+
+def qam_mod(bits):
+    sym = []
+    for i in range(0, len(bits), 4):
+        b = bits[i:i + 4]
+        sym += [QAM[b[0] * 2 + b[1]], QAM[b[2] * 2 + b[3]]]     # I, Q as two reals
+    return np.array(sym, np.float32)
+
+def qam_demod(sig):
+    bits = []
+    for v in sig:
+        k = int(np.argmin(np.abs(QAM - v)))
+        bits += [k // 2, k % 2]
+    return np.array(bits, np.uint8)
+
+# ============ UNIFIED belief codec: one model + one trainer + one transmit, controlled by flags ============
+# Replaces JSCC/AJSCC, train_jscc/train_ajscc, and tx_exp/tx_latent/tx_exp_awgn/tx_digjscc_qam/tx_ajscc/tx_rand.
+class CodecNet(nn.Module):
+    """One belief autoencoder for both regimes (replaces JSCC + AJSCC).
+    analog=True : continuous symbols, power-normalised (E|sym|^2=1), AWGN channel.
+    analog=False: tanh-bounded code sent as uint8 bits (BSC/QAM channel; BSC straight-through in training)."""
+    def __init__(self, k=4, analog=True):
+        super().__init__()
+        enc = [nn.Linear(DIM, 64), nn.ReLU(), nn.Linear(64, 64), nn.ReLU(), nn.Linear(64, k)]
+        if not analog: enc.append(nn.Tanh())                    # bound the code to [-1,1] for uint8 quantisation
+        self.enc = nn.Sequential(*enc)
+        self.dec = nn.Sequential(nn.Linear(k, 64), nn.ReLU(), nn.Linear(64, 64), nn.ReLU(), nn.Linear(64, DIM))
+        self.k = k; self.analog = analog
+    def norm(self, z):                                          # analog: per-entry power normalisation
+        return z * np.sqrt(self.k) / (z.norm(dim=-1, keepdim=True) + 1e-8)
+    def channel(self, z, pflip, rng):                          # digital: BSC bit-flip, straight-through (training)
+        by = _u8(z.detach().numpy().ravel()); bits = bsc(np.unpackbits(by), pflip, rng)
+        zq = torch.tensor(_un8(np.packbits(bits)).reshape(z.shape)); return z + (zq - z).detach()
+
+def train_codec(X, analog=True, train_noise=True, k=4, steps=4000, pmax=0.12):
+    """analog=True  -> AJSCC continuous symbols, AWGN (SNR ~ U(-12,15) dB) in the training loop;
+       analog=False -> JSCC digital code, BSC bit-flips (p ~ U(0,pmax), straight-through) in the loop.
+       train_noise=False trains the naive (clean-channel) variant. Position-weighted MSE (W_POS)."""
+    m = CodecNet(k, analog)
+    opt = torch.optim.Adam(m.parameters(), lr=2e-3); rng = np.random.default_rng(0)
+    X = torch.tensor(X); w = torch.ones(DIM); w[0] = w[1] = W_POS
+    for it in range(steps):
+        xb = X[torch.randint(0, len(X), (256,))]
+        z = m.enc(xb)
+        if analog:
+            z = m.norm(z)
+            snr = np.random.uniform(-12, 15) if train_noise else 40.0   # 40 dB ~ clean (naive)
+            y = z + torch.randn_like(z) * float(10 ** (-snr / 20))
+        else:
+            y = m.channel(z, rng.uniform(0, pmax) if train_noise else 0.0, rng)
+        loss = ((m.dec(y) - xb) ** 2 * w).mean()
+        opt.zero_grad(); loss.backward(); opt.step()
+    m.eval(); return m
+
+@torch.no_grad()
+def transmit(m, v, *, learnedhead, modulation, channel, noise, rng, fec=False, randomize=False):
+    """One belief round-trip (x,y, ...)->channel->(x',y',...), controlled by flags:
+      learnedhead: False = explicit scalar-quant of x,y ONLY (m unused); True = learned AE m.enc/m.dec (full 8-d).
+      modulation : 'analog' (continuous symbols, needs learnedhead) | 'qam' (16-QAM) | 'none' (raw uint8 bits).
+      channel    : 'awgn' (noise=sigma) | 'bsc' (noise=pflip) | 'none' (no channel, compression only).
+      fec        : Hamming(7,4) on the bitstream (explicit digital only). randomize: random analog code (control)."""
+    if learnedhead:
+        if randomize and modulation == "analog":
+            pay = m.norm(torch.randn(1, m.k)).numpy().ravel()
+        else:
+            z = m.enc(torch.tensor(v[None]))
+            if modulation == "analog": z = m.norm(z)
+            pay = z.numpy().ravel()
+    else:
+        pay = np.asarray(v[:2], np.float32)
+    if modulation == "analog":
+        rec = pay + (rng.normal(0, noise, pay.shape).astype(np.float32) if channel == "awgn" else 0.0)
+    else:
+        bits = np.unpackbits(_u8(pay)); nbits = len(pay) * 8
+        if fec:
+            bits = np.concatenate([hamming_enc(bits.reshape(-1, 4)[i]) for i in range(len(bits) // 4)])
+        if modulation == "qam":
+            if len(bits) % 8: bits = np.concatenate([bits, np.zeros((-len(bits)) % 8, np.uint8)])  # pad to QAM byte
+            sig = qam_mod(bits)
+            if channel == "awgn": sig = sig + rng.normal(0, noise, sig.shape).astype(np.float32)
+            bits = qam_demod(sig)
+        elif channel == "bsc":
+            bits = bsc(bits, noise, rng)
+        if fec:
+            bits = np.concatenate([hamming_dec(bits[i * 7:(i + 1) * 7]) for i in range(nbits // 4)])
+        rec = _un8(np.packbits(bits[:nbits]))
+    if learnedhead:
+        return m.dec(torch.tensor(rec[None].astype(np.float32))).numpy()[0]
+    r = np.zeros(DIM, np.float32); r[:2] = rec[:2]; r[4] = 1.0
+    return r
+
+import glob as _glob
+ALLWINS = sorted(os.path.basename(p) for p in _glob.glob(f"{MV}/win_*"))
+
+# ===================== BELIEF-CODEC EVAL + REVIEWER DIAGNOSTICS (was window_eval.py) =====================
+class VAE(nn.Module):
+    def __init__(self, zdim):
+        super().__init__()
+        self.enc = nn.Sequential(nn.Linear(DIM, 64), nn.ReLU(), nn.Linear(64, 64), nn.ReLU())
+        self.mu = nn.Linear(64, zdim); self.lv = nn.Linear(64, zdim)
+        self.dec = nn.Sequential(nn.Linear(zdim, 64), nn.ReLU(), nn.Linear(64, 64), nn.ReLU(),
+                                 nn.Linear(64, DIM))
+        self.zdim = zdim
+
+    def forward(self, x):
+        h = self.enc(x); mu, lv = self.mu(h), self.lv(h)
+        z = mu + torch.randn_like(mu) * torch.exp(0.5 * lv)
+        return self.dec(z), mu, lv
+
+    def roundtrip(self, v):
+        """deterministic encode -> int8 quantise (scale 4sigma->127) -> decode."""
+        with torch.no_grad():
+            mu = self.mu(self.enc(torch.tensor(v[None])))
+            q = torch.clamp(torch.round(mu / 4.0 * 127), -127, 127) * 4.0 / 127
+            return self.dec(q).numpy()[0]
+
+def train_vae(X, zdim, steps=3000, beta=0.02):
+    m = VAE(zdim); opt = torch.optim.Adam(m.parameters(), lr=2e-3)
+    X = torch.tensor(X)
+    w = torch.ones(DIM); w[0] = w[1] = W_POS
+    for it in range(steps):
+        xb = X[torch.randint(0, len(X), (256,))]
+        xr, mu, lv = m(xb)
+        rec = ((xr - xb) ** 2 * w).mean()
+        kl = (-0.5 * (1 + lv - mu ** 2 - lv.exp())).mean()
+        loss = rec + beta * kl
+        opt.zero_grad(); loss.backward(); opt.step()
+    m.eval()
+    return m
+
+def codec_main(win):
+    # ---- harvest: collect emission vectors (train = first 60% by time) ----
+    bag_tr, bag_all = [], []
+    t_end = [0.0]
+    def collector(e, pose, t, sc):
+        v = vec_of(e, pose, t, sc)
+        bag_all.append((t, v)); t_end[0] = max(t_end[0], t)
+        return (e["p"], e["lb"])                                # pass-through
+    C.EMIT_HOOK = collector
+    print("== harvest (camrad-full, pass-through) ==")
+    base = compare_run(win, only="camrad-full")["camrad-full"]
+    t_split = t_end[0] * SPLIT_T
+    Xtr = np.stack([v for t, v in bag_all if t <= t_split])
+    print(f"harvested {len(bag_all)} emissions, {len(Xtr)} train (t <= {t_split:.1f}s)\n")
+
+    # ---- codecs ----
+    def explicit_int8(e, pose, t, sc):
+        v = vec_of(e, pose, t, sc)
+        q = np.clip(np.round(v * 127), -127, 127) / 127         # 8 x int8
+        return devec(q, pose)
+    codecs = {"explicit-fp32": None, "explicit-int8": explicit_int8}
+    for zd in (8, 4, 2):
+        m = train_vae(Xtr, zd)
+        err = []
+        for t, v in bag_all:
+            if t > t_split:
+                r = m.roundtrip(v)
+                err.append(30 * np.hypot(r[0] - v[0], r[1] - v[1]))
+        print(f"latent-{zd}: held-out position reconstruction p50 {np.median(err):.2f} m "
+              f"p90 {np.percentile(err, 90):.2f} m")
+        codecs[f"latent-{zd}"] = (lambda mm: lambda e, pose, t, sc:
+                                  devec(mm.roundtrip(vec_of(e, pose, t, sc)), pose))(m)
+
+    # ---- eval each codec through the full pipeline ----
+    BYTES = {"explicit-fp32": 32, "explicit-int8": 8, "latent-8": 8, "latent-4": 4, "latent-2": 2}
+    print(f"\n{'codec':<14} {'B/entry':>7} {'LIVE':>6} {'BLIND':>6} {'RETRIEVAL':>9} {'WORLD':>6} {'ghosts':>7}")
+    for name, hook in codecs.items():
+        C.EMIT_HOOK = hook
+        S = compare_run(win, only="camrad-full")["camrad-full"]
+        rtr = S["n2"] / S["n1"] if S["n1"] else 0
+        print(f"{name:<14} {BYTES[name]:>7} {S['fovh']/max(1,S['fov']):>6.2f} "
+              f"{S['blm']/max(1,S['bl']):>6.2f} {rtr:>9.2f} {S['lm']/max(1,S['all']):>6.2f} "
+              f"{S['gh']/max(1,S['qf']):>7.2f}")
+    C.EMIT_HOOK = None
+
+def codec_study(win, title, level_kind, levels, rows):
+    """UNIFIED channel comparison (replaces jscc_main/qam_main/awgn_main). Harvest the window's emission
+    beliefs once, train each distinct codec model once, then sweep every row over `levels`, running the
+    identical memory bank per (row, level) and reporting BLIND/RETRIEVAL/WORLD/ghosts + P/F1/AP.
+      level_kind : 'pflip' (BSC, noise = level) | 'snr_db' (AWGN, noise = 10**(-level/20)).
+      rows       : each = dict(name, learnedhead, modulation, channel, [fec], [randomize],
+                               [model=(analog, train_noise)]); model omitted => explicit (m=None)."""
+    print(f"== {title}\n== harvest {win} (camrad-full, pass-through) ==", flush=True)
+    X = _harvest(win)                                              # reuse the one harvest helper
+    models = {}                                                    # train each distinct (analog, train_noise) once
+    for r in rows:
+        ms = r.get("model")
+        if ms and ms not in models: models[ms] = train_codec(X, analog=ms[0], train_noise=ms[1])
+    print(f"{len(X)} emission vectors; trained {len(models)} model(s)\n")
+    hdr = "pflip" if level_kind == "pflip" else "SNR dB"
+    print(f"{'codec':<34} {hdr:>7} {'BLIND':>6} {'RETRIEVAL':>9} {'WORLD':>6} {'ghosts':>7}")
+    for r in rows:
+        m = models.get(r.get("model"))
+        kw = dict(learnedhead=r["learnedhead"], modulation=r["modulation"], channel=r["channel"],
+                  fec=r.get("fec", False), randomize=r.get("randomize", False))
+        for lv in levels:
+            noise = lv if level_kind == "pflip" else float(10 ** (-lv / 20))
+            rng = np.random.default_rng(7)
+            C.EMIT_HOOK = (lambda m, kw, noise, rng: lambda e, pose, t, sc:
+                         devec(transmit(m, vec_of(e, pose, t, sc), noise=noise, rng=rng, **kw), pose))(m, kw, noise, rng)
+            S = compare_run(win, only="camrad-full")["camrad-full"]
+            rtr = S["n2"] / S["n1"] if S["n1"] else 0
+            print(f"{r['name']:<34} {lv:>7} {S['blm']/max(1,S['bl']):>6.2f} {rtr:>9.2f} "
+                  f"{S['lm']/max(1,S['all']):>6.2f} {S['gh']/max(1,S['qf']):>7.2f} | "
+                  f"P {S['prec']:.2f} F1 {S['f1']:.2f} AP {S['ap']:.2f}", flush=True)
+    C.EMIT_HOOK = None
+
+# Each study is pure config: which codecs to compare + which channel axis to sweep.
+CODEC_STUDIES = {
+    "jscc": dict(title="BSC bit-flip: explicit(+Hamming) vs learned digital code", level_kind="pflip",
+                 levels=[0.0, 0.02, 0.05, 0.10, 0.15], rows=[
+        dict(name="exp2B-naked(16b)",   learnedhead=False, modulation="none", channel="bsc"),
+        dict(name="exp2B+Ham(32b)",     learnedhead=False, modulation="none", channel="bsc", fec=True),
+        dict(name="latent4-plain(32b)", learnedhead=True,  modulation="none", channel="bsc", model=(False, False)),
+        dict(name="latent4-JSCC(32b)",  learnedhead=True,  modulation="none", channel="bsc", model=(False, True))]),
+    "qam": dict(title="16-QAM over AWGN, fixed modulation, coding varies", level_kind="snr_db",
+                levels=[10, 5, 0, -5, -10], rows=[
+        dict(name="16QAM explicit naked (4use)",      learnedhead=False, modulation="qam", channel="awgn"),
+        dict(name="16QAM explicit+Hamming (8use)",    learnedhead=False, modulation="qam", channel="awgn", fec=True),
+        dict(name="16QAM learned noise-naive (8use)", learnedhead=True,  modulation="qam", channel="awgn", model=(False, False)),
+        dict(name="16QAM learned noise-trained (8use)", learnedhead=True, modulation="qam", channel="awgn", model=(False, True))]),
+    "awgn": dict(title="AWGN: analog DeepJSCC vs digital 16-QAM at matched channel uses", level_kind="snr_db",
+                 levels=[10, 5, 0, -5, -10], rows=[
+        dict(name="analog-JSCC(4use)",  learnedhead=True,  modulation="analog", channel="awgn", model=(True, True)),
+        dict(name="analog-naive(4use)", learnedhead=True,  modulation="analog", channel="awgn", model=(True, False)),
+        dict(name="digJSCC-QAM(8use)",  learnedhead=True,  modulation="qam",    channel="awgn", model=(False, True)),
+        dict(name="16QAM-naked(4use)",  learnedhead=False, modulation="qam",    channel="awgn"),
+        dict(name="16QAM+Ham(8use)",    learnedhead=False, modulation="qam",    channel="awgn", fec=True)]),
+}
+
+# ===================== DIAG: reviewer diagnostics (random-input / route-split / GT-in-memory upper bound) =====================
+def _harvest(win):
+    """pass-through camrad-full run -> this window's emission vectors (N, DIM)."""
+    bag = []
+    def collector(e, pose, t, sc): bag.append(vec_of(e, pose, t, sc)); return (e["p"], e["lb"])
+    C.EMIT_HOOK = collector
+    compare_run(win, only="camrad-full")
+    C.EMIT_HOOK = None
+    return np.stack(bag) if bag else np.zeros((0, DIM), np.float32)
+
+def _recon_err(m, V, sigma, rng, randomize=False):
+    """analog-JSCC held-out position reconstruction error (m) per emission. randomize=True feeds a
+    RANDOM code to the decoder instead of enc(v)."""
+    out = []
+    with torch.no_grad():
+        for v in V:
+            z = m.norm(torch.randn(1, m.k)) if randomize else m.norm(m.enc(torch.tensor(v[None])))
+            y = z + torch.tensor(rng.normal(0, sigma, (1, m.k)).astype(np.float32))
+            r = m.dec(y).numpy()[0]
+            out.append(30 * float(np.hypot(r[0] - v[0], r[1] - v[1])))
+    return np.array(out)
+
+def _pool_blind(te_w, tx=None, sigma=0.0, gt_write=False):
+    """Loop camrad-full over held-out routes, optionally piping each emission through codec `tx`
+    (a transmit-lambda(v, sigma, rng); fresh rng per window) and/or writing GT. Pool blind-zone stats.
+    -> dict(bl, blm, gh, qf, tpB, fpB, apB). Shared by diag_main / gtmem_main / prcurve_main."""
+    C.GT_WRITE = gt_write
+    acc = dict(bl=0, blm=0, gh=0, qf=0, tpB=0, fpB=0, apB=[])
+    for w in te_w:
+        if tx is not None:
+            rng = np.random.default_rng(7)
+            C.EMIT_HOOK = (lambda f_, s_, r_: lambda e, pose, t, sc:
+                         devec(f_(vec_of(e, pose, t, sc), s_, r_), pose))(tx, sigma, rng)
+        else:
+            C.EMIT_HOOK = None
+        S = compare_run(w, only="camrad-full")["camrad-full"]
+        for key in ("bl", "blm", "gh", "qf", "tpB", "fpB"): acc[key] += S[key]
+        acc["apB"] += list(S["apbagB"])
+    C.GT_WRITE = False; C.EMIT_HOOK = None
+    return acc
+
+def _blind_row(label, a):
+    print(f"{label:<26}{a['blm']/max(1,a['bl']):>9.2f}{voc_ap(a['apB'], a['bl']):>9.2f}"
+          f"{a['tpB']/max(1,a['tpB']+a['fpB']):>8.2f}{a['gh']/max(1,a['qf']):>8.1f}", flush=True)
+
+def diag_main(wins):
+    """Reviewer diagnostics, all on HELD-OUT ROUTES (train codec on some windows, test on others):
+      (A) vector-level position reconstruction error: real code vs RANDOM-input code vs mean-predictor
+          -> if RANDOM == real, the decoder ignores its input.
+      (B) pipeline BLIND recall + blind-AP/P: uncompressed vs codec vs random-input vs GT-in-memory
+          -> blind precision/AP (not just recall); GT-in-memory = labels-vs-mechanism upper bound."""
+    wins = wins or ALLWINS
+    ntr = max(1, round(len(wins) * 2 / 3))
+    tr_w, te_w = wins[:ntr], wins[ntr:]
+    # harvest cache: the 12-window harvest is deterministic -> cache Xtr/Xte so codec-only tweaks skip the ~4 min.
+    # Keyed by the window list; delete the file (or set DIAG_NOCACHE=1) if the pipeline/harvest changes.
+    import hashlib as _hl
+    HCACHE = os.path.expanduser(f"~/.cache/ti_diag_harvest_{_hl.md5('|'.join(wins).encode()).hexdigest()[:10]}.npz")
+    if os.environ.get("DIAG_NOCACHE") != "1" and os.path.exists(HCACHE):
+        _z = np.load(HCACHE); Xtr, Xte = _z["Xtr"], _z["Xte"]
+        print(f"== loaded cached harvest {HCACHE} ==", flush=True)
+    else:
+        print(f"== harvest {len(wins)} windows (route-tagged) ==", flush=True)
+        Xw = {}
+        for w in wins:
+            Xw[w] = _harvest(w); print(f"  {w}: {len(Xw[w])} emissions", flush=True)
+        Xtr = np.concatenate([Xw[w] for w in tr_w]); Xte = np.concatenate([Xw[w] for w in te_w])
+        np.savez(HCACHE, Xtr=Xtr, Xte=Xte); print(f"  (cached harvest -> {HCACHE})", flush=True)
+    print(f"\nROUTE split: TRAIN {len(tr_w)} win / {len(Xtr)} emissions   TEST {len(te_w)} win / {len(Xte)} emissions")
+    print(f"  train routes: {tr_w}\n  test routes : {te_w}\n== train analog-JSCC on TRAIN routes only ==", flush=True)
+    m = train_codec(Xtr, analog=True, train_noise=True); mu = Xtr.mean(0)
+
+    print("\n=== (A) HELD-OUT position reconstruction error (m): does the decoder use its input? ===")
+    e_mean = 30 * np.hypot(Xte[:, 0] - mu[0], Xte[:, 1] - mu[1])          # mean-predictor: ignores input AND channel
+    # UNCOMPRESSED fp32 pushed through the SAME analog AWGN channel: the raw (x,y) are sent as 2 analog symbols,
+    # power-normalised to unit symbol power (fixed TX scale known from TRAIN -> SNR matched to the code's E|sym|^2=1),
+    # AWGN added, de-scaled at RX. No source coding/redundancy -> degrades straight with the channel.
+    scale = float(np.sqrt(np.mean(Xtr[:, :2] ** 2)))
+    # compute +10/-10 FIRST (same order/code -> identical numbers), then the NOISE-FREE column (sigma=0, no AWGN:
+    # the codec's intrinsic reconstruction loss -- enc->dec with a clean channel).
+    cols = {}
+    for cname, snr in [("+10 dB", 10), ("-10 dB", -10), ("noise-free", None)]:
+        sigma = 0.0 if snr is None else float(10 ** (-snr / 20))
+        e_real = _recon_err(m, Xte, sigma, np.random.default_rng(7))
+        e_rand = _recon_err(m, Xte, sigma, np.random.default_rng(7), randomize=True)
+        rng_u = np.random.default_rng(7)
+        yq = (Xte[:, :2] / scale) + rng_u.normal(0, sigma, (len(Xte), 2)).astype(np.float32)   # unit-power TX + AWGN
+        e_uncomp = 30 * np.hypot(yq[:, 0] * scale - Xte[:, 0], yq[:, 1] * scale - Xte[:, 1])    # de-scale, position err
+        # PLAIN QUANTIZATION at the same digital budget: (x,y) uniformly scalar-quantized to 8 bits each over +/-30 m
+        # (transmit explicit/qam/awgn), 16-QAM, AWGN, hard-demod, dequantize. noise-free (sigma=0) = pure quant error.
+        rng_q = np.random.default_rng(7); eq = []
+        for v in Xte:
+            r = transmit(None, v, learnedhead=False, modulation="qam", channel="awgn", noise=sigma, rng=rng_q, fec=False)
+            eq.append(30 * float(np.hypot(r[0] - v[0], r[1] - v[1])))
+        e_quant = np.array(eq)
+        cols[cname] = {"uncompressed fp32/AWGN": e_uncomp, "analog-JSCC (real)": e_real,
+                       "plain-quant 16-QAM (8b)": e_quant, "RANDOM-input code": e_rand, "mean-predictor": e_mean}
+    ORDER = ["noise-free", "+10 dB", "-10 dB"]                            # noise-free column added at the front
+    print(f"{'source':<24}" + "".join(f"{c:>17}" for c in ORDER) + "   (p50 / p90, m)")
+    for s in ["uncompressed fp32/AWGN", "analog-JSCC (real)", "plain-quant 16-QAM (8b)",
+              "RANDOM-input code", "mean-predictor"]:
+        row = "".join(f"{np.median(cols[c][s]):>9.2f} /{np.percentile(cols[c][s], 90):>5.2f}" for c in ORDER)
+        print(f"{s:<24}{row}", flush=True)
+
+    print("\n=== (B) HELD-OUT-ROUTE pipeline: BLIND recall / blind-AP / blind-P (pooled over test windows) ===")
+    print(f"{'config':<26}{'BLINDrec':>9}{'blindAP':>9}{'blindP':>8}{'ghost/f':>8}")
+    def pooled(label, tx=None, gt_write=False, snr=-10):
+        _blind_row(label, _pool_blind(te_w, tx, float(10 ** (-snr / 20)), gt_write))
+    pooled("uncompressed (fp32)")
+    pooled("analog-JSCC @ -10dB", tx=lambda v, s_, rng: transmit(m, v, learnedhead=True, modulation="analog", channel="awgn", noise=s_, rng=rng))
+    pooled("RANDOM-input @ -10dB", tx=lambda v, s_, rng: transmit(m, v, learnedhead=True, modulation="analog", channel="awgn", noise=s_, rng=rng, randomize=True))
+    pooled("GT-in-memory (upper bnd)", gt_write=True)
+    C.EMIT_HOOK = None; C.GT_WRITE = False
+
+def gtmem_main(wins):
+    """GT-in-memory upper bound only (no harvest/codec): write ground-truth boxes to the bank and measure
+    blind recall / blind-AP / blind-P on the held-out test routes. Isolates the memory MECHANISM from
+    detection/labels -- if even GT-in-memory can't recall the blind zone, more labels won't help."""
+    wins = wins or ALLWINS
+    ntr = max(1, round(len(wins) * 2 / 3)); te_w = wins[ntr:]
+    print(f"GT-in-memory upper bound, held-out test routes {te_w}\n")
+    print(f"{'config':<26}{'BLINDrec':>9}{'blindAP':>9}{'blindP':>8}{'ghost/f':>8}")
+    for label, gw in [("detectors (uncompressed)", False), ("GT-in-memory (upper bnd)", True)]:
+        _blind_row(label, _pool_blind(te_w, gt_write=gw))
+
+def prcurve_main(wins):
+    """Labels-vs-compression, held-out routes. Two writes-sources {real detectors, GT-in-memory} x
+    {uncompressed, analog-JSCC codec @ SNR sweep}. Produces:
+      pr_blindzone.png  — 4-curve blind-zone PR plot @ -10 dB (the 2x2 at the stress SNR)
+      pr_snrsweep.png   — blind-AP vs channel SNR for real+codec and GT+codec (uncompressed = dashed refs)
+    plus the 2x2 AP table. Caches the trained codec (_ajscc_cache.pt) and all bags (pr_blindzone.pkl)
+    so the plots can be restyled without recomputing."""
+    import matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt, pickle
+    wins = wins or ALLWINS
+    ntr = max(1, round(len(wins) * 2 / 3)); tr_w, te_w = wins[:ntr], wins[ntr:]
+    SNRS = [10, 0, -10]
+    pklpath = f"{HERE}/pr_blindzone.pkl"
+    cells = pickle.load(open(pklpath, "rb")) if os.path.exists(pklpath) else {}
+    want = ([("real", None), ("GT", None)]                          # uncompressed
+            + [(s, snr) for s in ("real", "GT") for snr in SNRS]    # codec @ SNR
+            + [("real", "clean"), ("GT", "clean")])                 # codec with NO channel noise (pure compression)
+    missing = [k for k in want if k not in cells]
+    if missing:
+        ckpath = f"{HERE}/checkpoints/_ajscc_cache.pt"
+        if os.path.exists(ckpath):
+            m = CodecNet(4, analog=True); m.load_state_dict(torch.load(ckpath)); m.eval(); print("loaded cached codec", flush=True)
+        else:
+            print(f"harvest {len(tr_w)} train routes to train the codec (held out from the {len(te_w)} test routes)...", flush=True)
+            Xtr = np.concatenate([_harvest(w) for w in tr_w])
+            print(f"train analog-JSCC on {len(Xtr)} emissions", flush=True)
+            m = train_codec(Xtr, analog=True, train_noise=True); torch.save(m.state_dict(), ckpath)
+        codec = lambda v, s_, rng: transmit(m, v, learnedhead=True, modulation="analog", channel="awgn", noise=s_, rng=rng)
+
+        def run(gt_write, tx, sigma):
+            """pooled blind (bag, bl) over test routes for one (source, codec, sigma) cell."""
+            a = _pool_blind(te_w, tx, sigma, gt_write)
+            return sorted(a["apB"], key=lambda x: -x[0]), a["bl"]
+
+        for key in missing:                                         # compute only the cells not already cached
+            src, mode = key; gw = (src == "GT")
+            if mode is None: cells[key] = run(gw, None, 0.0)                     # uncompressed
+            elif mode == "clean": cells[key] = run(gw, codec, 0.0)              # codec, NO channel noise
+            else: cells[key] = run(gw, codec, float(10 ** (-mode / 20)))        # codec @ SNR dB
+            print(f"{key} done", flush=True)
+        pickle.dump(cells, open(pklpath, "wb"))
+    else:
+        print(f"all cells cached {pklpath} (re-plot only)", flush=True)
+
+    def pr(key):
+        """-> (recall, raw precision, interpolated envelope, AP). AP = COCO 101-point: mean of the
+        interpolated precision sampled at recall 0, 0.01, ... 1.0 (precision = 0 beyond max recall)."""
+        bag, bl = cells[key]; tp = 0; rec = []; pre = []
+        for k, (s, t) in enumerate(bag, 1): tp += t; rec.append(tp / max(1, bl)); pre.append(tp / k)
+        rec = np.array(rec); pre = np.array(pre)
+        env = np.maximum.accumulate(pre[::-1])[::-1] if len(pre) else pre   # p_interp(r) = max precision at recall >= r
+        grid = np.linspace(0, 1, 101)                                      # COCO 101-point recall grid
+        if len(env):
+            idx = np.searchsorted(rec, grid, side="left")
+            ap101 = float(np.where(idx < len(env), env[np.clip(idx, 0, len(env) - 1)], 0.0).mean())
+        else:
+            ap101 = 0.0
+        return rec, pre, env, ap101
+
+    # ---- figure 1: 6-curve PR, INTERPOLATED -- per source: uncompressed / codec no-noise / codec @ -10 dB ----
+    fig, ax = plt.subplots(figsize=(7.6, 5.7), dpi=140); fig.patch.set_facecolor("white"); ax.set_facecolor("white")
+    SIX = [("real: uncompressed",     ("real", None),    "#3B6EA5"),
+           ("real: codec, no noise",  ("real", "clean"), "#E08214"),
+           ("real: codec @ -10 dB",   ("real", -10),     "#C0504D"),
+           ("GT: uncompressed",       ("GT", None),      "#2E8B57"),
+           ("GT: codec, no noise",    ("GT", "clean"),   "#17A2A2"),
+           ("GT: codec @ -10 dB",     ("GT", -10),       "#7A5AA6")]
+    for label, key, col in SIX:
+        rec, pre, env, ap = pr(key)
+        if not len(rec): continue
+        grid = np.linspace(0.0, float(rec[-1]), 240)                              # uniform recall grid (smooths the step mass)
+        ge = env[np.clip(np.searchsorted(rec, grid, side="left"), 0, len(env) - 1)]  # p_interp(r) resampled on the grid
+        ax.plot(grid, ge, "-", color=col, lw=2.0, label=f"{label}    AP {ap:.2f}")
+        ax.scatter([rec[-1]], [pre[-1]], color=col, s=40, zorder=5, edgecolor="k", lw=0.5)   # dot = raw P at emit gate
+    ax.set_xlabel("blind-zone recall"); ax.set_ylabel("precision (interpolated)"); ax.set_xlim(0, 1.02); ax.set_ylim(0, 1.03)
+    ax.set_title("Blind-zone PR (interpolated, held-out routes) — compression: no channel noise vs @ -10 dB\n"
+                 "uncompressed→no-noise = pure compression · no-noise→-10 dB = channel · AP = COCO 101-point · dot = raw P (score ≥ 0.25)", fontsize=8.5)
+    ax.legend(loc="upper right", fontsize=7.5); ax.grid(alpha=0.3)
+    fig.savefig(f"{HERE}/pr_blindzone.png", bbox_inches="tight"); plt.close(fig)
+
+    # ---- figure 2: blind-AP across the channel (clean=no-noise, then +10/0/-10) ----
+    fig, ax = plt.subplots(figsize=(6.9, 4.9), dpi=140); fig.patch.set_facecolor("white"); ax.set_facecolor("white")
+    ax.axhline(pr(("GT", None))[3], ls="--", color="#2E8B57", lw=1.3, label=f"GT uncompressed (ceiling) {pr(('GT',None))[3]:.2f}")
+    ax.axhline(pr(("real", None))[3], ls="--", color="#3B6EA5", lw=1.3, label=f"real uncompressed {pr(('real',None))[3]:.2f}")
+    XMODES = [("clean", 20), (10, 10), (0, 0), (-10, -10)]       # (cell-mode, x-position); clean = no channel noise
+    for src, col in [("GT", "#7A5AA6"), ("real", "#C0504D")]:
+        ax.plot([x for _, x in XMODES], [pr((src, md))[3] for md, _ in XMODES], "-o", color=col, lw=1.9, label=f"{src} + codec")
+    ax.set_xticks([x for _, x in XMODES]); ax.set_xticklabels(["clean", "10", "0", "-10"])
+    ax.set_xlabel("channel SNR (dB)    [clean = codec with no channel noise = pure compression]")
+    ax.set_ylabel("blind-AP"); ax.set_ylim(0, 1.03)
+    ax.set_title("Compression loss vs channel loss: blind-AP across the codec channel, held-out routes\n"
+                 "(dashed = uncompressed; clean→dashed = pure compression; clean→-10 dB = channel)", fontsize=9)
+    ax.legend(loc="center left", fontsize=8); ax.grid(alpha=0.3)
+    fig.savefig(f"{HERE}/pr_snrsweep.png", bbox_inches="tight"); plt.close(fig)
+
+    print("\n=== blind-AP (COCO 101-point): labels (row) x compression (col), held-out ===")
+    COLS = [("uncompressed", None), ("codec clean", "clean"), ("codec@10", 10), ("codec@0", 0), ("codec@-10", -10)]
+    print(f"{'source':<8}" + "".join(f"{nm:>14}" for nm, _ in COLS))
+    for src in ["real", "GT"]:
+        print(f"{src:<8}" + "".join(f"{pr((src, md))[3]:>14.2f}" for _, md in COLS), flush=True)
+    print(f"saved {HERE}/pr_blindzone.png + pr_snrsweep.png", flush=True)
+
 def odo_build(win):
     WD = f"{MV}/{win}"
     z = np.load(f"{WD}/sensors.npz", allow_pickle=True)
@@ -171,9 +999,13 @@ def odo_build(win):
                 if r is not None: vals.append(r["res"])
             if len(vals) >= 2 and (best is None or np.mean(vals) < best):
                 best, btag = float(np.mean(vals)), (sign, cut)
-    sign, cut = btag
-    print(f"deskew convention: sign={sign:+.0f} cut={cut:.2f} "
-          f"(residual {best:.3f} m over {len(hot)} turn frames)", flush=True)
+    if btag is None:                                              # static ego: no turn frames to self-calibrate on
+        sign, cut = 1.0, 0.0                                      # deskew is a no-op without ego motion anyway
+        print("deskew convention: default sign=+1 cut=0.00 (no turn frames found; static/near-static ego)", flush=True)
+    else:
+        sign, cut = btag
+        print(f"deskew convention: sign={sign:+.0f} cut={cut:.2f} "
+              f"(residual {best:.3f} m over {len(hot)} turn frames)", flush=True)
 
     # ---- pass B: deskewed scans, keyframe registration ----
     DS = [prep(L[i], wA[i], vA[i], sign, cut) if abs(wA[i]) > np.radians(3) or vA[i] > 0.3
@@ -424,12 +1256,10 @@ def odo_viz(win):
     shutil.copy(out_local, f"{VD}/V7_flipbook.mp4"); shutil.rmtree(td)
     print(f"viz saved to {VD}", flush=True)
 
-
 # ===================== DETECT (was window_detect.py) =====================
 
-
 def detect_main(win):
-    import cv2, data_l2, pack_day
+    import cv2, data as data_l2, pack_day
     import camera_detector as CD
     import precompute_proposals as PP
     WD = f"{MV}/{win}"
@@ -449,14 +1279,16 @@ def detect_main(win):
             lid = np.concatenate([lid, np.ones((len(lid), 1), np.float32)], 1)
         bev = pack_day.ra_to_bev(RA[i].astype(np.float32), az, rf)
         rpts = data_l2.radar_points(bev, la, fa)
+        # belief codec stores detections in memory, so it wants the clean OPERATING-point set (not the full
+        # area-under-curve tail that precompute_proposals now emits by default) -- pass the operating decode explicitly.
         props = dict(
-            lidar=[(b, s) for b, s in PP.voxel_props(det_lid, lid)],
-            radar=[(b, s) for b, s in PP.voxel_props(det_rad, rpts)])
+            lidar=[(b, s) for b, s in PP.voxel_props(det_lid, lid, thr=0.3, topk=20)],
+            radar=[(b, s) for b, s in PP.voxel_props(det_rad, rpts, thr=0.3, topk=20)])
         img = cv2.imread(f"{WD}/color/p{pids[i]:06d}.jpg")
         cam = []
         if img is not None:
             fr = dict(cam=cv2.cvtColor(img, cv2.COLOR_BGR2RGB), cam_idx=int(cci[i]), seq="2026.05.08")
-            cam = [(p["bev_box"], p["score"], p["label"]) for p in CD.propose(fr, nets)]
+            cam = [(p["bev_box"], p["score"], p["label"]) for p in CD.propose(fr, nets, emit_thr=CD.EMIT_THR)]
         props["cam"] = cam
         _, us = gt_centres(lab, int(pids[i]))
         out.append(dict(pid=int(pids[i]), t=float(lt[i]), props=props,
@@ -469,73 +1301,9 @@ def detect_main(win):
     print(f"saved {WD}/proposals_window.pkl  totals {tot}", flush=True)
 
 
-# ===================== MEMORY (was window_memory.py) =====================
-
-HALF_FOV = np.radians(34.0); RMAX = 30.0
-TAU_S, TAU_M, EMIT, ASSOC = 30.0, 1.5, 0.25, 1.5
-WRITE_RMAX = 12.0      # trust gate: cam localises 0.7-0.9 m inside 12 m but 3.7-7.6 m beyond 18 m
-TRI_ON = False         # exit-sweep triangulation: TESTED AND REJECTED on win_8825-9175 -- the bearing
-                       # diversity needed for the solve appears exactly while the 2D box clips at the
-                       # image border (centre biased inward, bias grows through the sweep) -> 4 promoted
-                       # entries, placement p50 4.8 m, ghosts +3/frame, recall unchanged. Keep for scenes
-                       # where objects CROSS the wedge interior instead of exiting through the edge.
-TRI_MIN_RAYS, TRI_MIN_SPREAD, TRI_MAX_RESID = 6, np.radians(8.0), 1.2
-RADAR_XCHK = True      # radar cross-check: far cam det -> radar range along the cam bearing
-                       # (cam bearing ~1 deg accurate + radar range ~cm accurate = certified write)
-XCHK_AZ, XCHK_MINPTS = np.radians(4.0), 2
-XCHK_PERSIST = 1       # TESTED AND REJECTED at 2: true objects give SPARSE certified sightings
-                       # (filtered out) while ghost streams are SYSTEMATIC (cam FP at a wall corner,
-                       # certified every frame by real radar energy) -- persistence selects wrongly.
-XCHK_MINSCORE = 0.0    # score gate TESTED, NO EFFECT: ghost streams are HIGH-score cam FPs on radar-
-                       # reflective structure (walls) -- a camera-side FP problem, not filterable here
-NEG_DECAY = 0.97
-FLOOR = float(__import__('os').environ.get('WC_FLOOR', 0.26))       # per-miss decay, TRUST-ZONE only: measured per-object cam recall can be 13%
-                       # (obj3: 7 hits / 53 in-FOV frames) -- 0.85 killed correct entries between sightings
-WARM = 15.0
-
-def radius_of(lb): return 1.0 if lb in ("person", "bicycle", "motorcycle") else 2.0
-
-def in_fov(pw, pose, yawc):
-    """world point inside the camera wedge at `pose`?"""
-    d = rot(pose[2]).T @ (pw - pose[:2])
-    r = np.hypot(*d)
-    return r <= RMAX and abs((np.arctan2(d[1], d[0]) - yawc + np.pi) % (2 * np.pi) - np.pi) <= HALF_FOV
-
-def radar_range_at(rpts, az_c, r_mono):
-    """radar range along camera bearing az_c, gated by the mono range band; None if no support."""
-    if rpts is None or not len(rpts): return None
-    az = np.arctan2(rpts[:, 1], rpts[:, 0]); rr = np.hypot(rpts[:, 0], rpts[:, 1])
-    m = (np.abs((az - az_c + np.pi) % (2 * np.pi) - np.pi) <= XCHK_AZ) & \
-        (np.abs(rr - r_mono) <= np.maximum(5.0, 0.5 * r_mono)) & (rr > 2.0)
-    if m.sum() < XCHK_MINPTS: return None
-    w = rpts[m, 2] - rpts[m, 2].min() + 1e-3
-    o = np.argsort(rr[m]); cw = np.cumsum(w[o])
-    return float(rr[m][o][np.searchsorted(cw, cw[-1] / 2)])     # power-weighted median range
-
-def tri_solve(rays):
-    """least-squares intersection of 2D rays [(o,d)]; robust re-solve after trimming worst 30%.
-    -> (point, median residual, angular spread) or None if degenerate."""
-    def solve(rs):
-        A = np.zeros((2, 2)); b = np.zeros(2)
-        for o, d in rs:
-            Nm = np.eye(2) - np.outer(d, d)
-            A += Nm; b += Nm @ o
-        if abs(np.linalg.det(A)) < 1e-6: return None
-        return np.linalg.solve(A, b)
-    p0 = solve(rays)
-    if p0 is None: return None
-    res = [float(np.hypot(*((np.eye(2) - np.outer(d, d)) @ (p0 - o)))) for o, d in rays]
-    keep = [r for _, r in sorted(zip(res, rays))][:max(4, int(0.7 * len(rays)))]
-    p1 = solve(keep)
-    if p1 is None: return None
-    res1 = [float(np.hypot(*((np.eye(2) - np.outer(d, d)) @ (p1 - o)))) for o, d in keep]
-    angs = [np.arctan2(d[1], d[0]) for _, d in keep]
-    spread = max(angs) - min(angs)
-    return p1, float(np.median(res1)), float(spread)
-
 def memory_run(win, viz=False, source="cam"):
     WD = f"{MV}/{win}"
-    P = pickle.load(open(f"{WD}/proposals_window.pkl", "rb"))
+    P = pickle.load(open(f"{WD}/{os.environ.get('LF_PROPOSALS_WINDOW', 'proposals_window.pkl')}", "rb"))
     oz = np.load(f"{WD}/odometry.npz")
     poses = oz["poses"]; pids = oz["pids"]
     assert all(P[i]["pid"] == pids[i] for i in range(len(P)))
@@ -557,7 +1325,7 @@ def memory_run(win, viz=False, source="cam"):
     o_cam_ego = Tcl[:2, 3]                                      # camera origin in the lidar frame
     RPTS = None
     if source == "cam" and RADAR_XCHK:                          # radar points per frame (RA -> BEV -> CFAR)
-        import pack_day, data_l2
+        import pack_day, data as data_l2
         zs = np.load(f"{WD}/sensors.npz", allow_pickle=True)
         azc_, rfc_ = pack_day._convention("2026.05.08")
         fa_ = np.arange(0, 30.0001, 0.1); la_ = np.arange(-30, 30.0001, 0.1)
@@ -836,596 +1604,6 @@ def memory_run(win, viz=False, source="cam"):
         print(f"viz saved to {VD}", flush=True)
 
 
-# ===================== COMPARE (was window_compare.py) =====================
-
-RMAX_EVAL = 30.0
-EMIT_HOOK = None   # optional codec hook applied at EMISSION (the transmit point): f(e, pose, t, sc)
-                   # -> (world_pos, label) possibly reconstructed through a codec, or None to drop
-NEG = 0.97
-FLOOR = float(__import__('os').environ.get('WC_FLOOR', 0.26))
-WGATE = float(__import__('os').environ.get('WC_WGATE', 0.0))    # radar write score gate
-TAU_U = float(__import__('os').environ.get('WC_TAU_U', 30.0))   # persistence for UNCONFIRMED (n<NCONF)
-NCONF = int(__import__('os').environ.get('WC_NCONF', 1))        # confirmations for full tau
-CAM_TRUST = 12.0
-WEDGE = dict(cam=(np.radians(34.0), 30.0), radar=(np.radians(90.0), 25.0), lidar=(np.pi, 30.0))
-
-def voc_ap(bag, npos):
-    """VOC all-point AP from [(score, is_tp)] vs npos GT."""
-    if not bag or npos == 0: return 0.0
-    bag = sorted(bag, key=lambda x: -x[0])
-    tp = np.cumsum([b for _, b in bag]); fp = np.cumsum([1 - b for _, b in bag])
-    rc = tp / npos; pr = tp / np.maximum(tp + fp, 1e-9)
-    pri = np.maximum.accumulate(pr[::-1])[::-1]
-    ap, prev = 0.0, 0.0
-    for k in range(len(rc)):
-        if rc[k] > prev: ap += (rc[k] - prev) * pri[k]; prev = rc[k]
-    return float(ap)
-
-def compare_run(win, only=None):
-    WD = f"{MV}/{win}"
-    P = pickle.load(open(f"{WD}/proposals_window.pkl", "rb"))
-    poses = np.load(f"{WD}/odometry.npz")["poses"]
-    import camera_detector as CD, pack_day, data_l2
-    cb = CD.geo_calib("2026.05.08"); Tcl = np.array(cb["camera_to_lidar"], float)
-    YAW = dict(cam=float(np.arctan2(Tcl[1, 2], Tcl[0, 2])), radar=0.0, lidar=0.0)
-    t0 = P[0]["t"]; N = len(P)
-    zs = np.load(f"{WD}/sensors.npz", allow_pickle=True)
-    azc, rfc = pack_day._convention("2026.05.08")
-    fa = np.arange(0, 30.0001, 0.1); la = np.arange(-30, 30.0001, 0.1)
-    RPTS = [data_l2.radar_points(pack_day.ra_to_bev(zs["radar_ra"][k].astype(np.float32), azc, rfc),
-                                 la, fa) for k in range(N)]
-
-    def in_wedge(pw, pose, sensor):
-        half, rm = WEDGE[sensor]
-        d = rot(pose[2]).T @ (pw - pose[:2]); r = np.hypot(*d)
-        if r > rm: return False
-        if half >= np.pi - 1e-6: return True
-        return abs((np.arctan2(d[1], d[0]) - YAW[sensor] + np.pi) % (2 * np.pi) - np.pi) <= half
-
-    # live = sensors whose detections count live AND define the suite's FOV;
-    # certify = radar used ONLY to range-certify far cam writes (not live, not FOV)
-    VIZ_CFG = os.environ.get("WC_VIZ", "")                      # set to a suite name to render it
-    frames_viz = []
-    CFG = {"cam":          dict(live=["cam"], certify=False),
-           "radar":        dict(live=["radar"], certify=False),
-           "lidar":        dict(live=["lidar"], certify=False),
-           "camrad-live":  dict(live=["cam", "radar"], certify=False),
-           "camrad-cert":  dict(live=["cam"], certify=True),
-           "camrad-full":  dict(live=["cam", "radar"], certify=True, readgate=["cam"])}
-    print(f"{win}: {N} frames | identical bank/decay/read for all suites\n")
-    print(f"{'suite':<12} {'LIVE':>6} {'BLIND':>6} {'RETRIEVAL':>9} {'WORLD':>6} {'ghosts':>7}   "
-          f"(n in-FOV / blind / known / all)")
-    results = {}
-    for cfg, cc in CFG.items():
-        if only and cfg != only: continue
-        sensors, certify = cc["live"], cc["certify"]
-        readgate = cc.get("readgate", sensors)
-        bank = []
-        S = dict(fov=0, fovh=0, all=0, liv=0, lm=0, bl=0, blm=0, gh=0, qf=0, n1=0, n2=0,
-                 tp=0, fpd=0); apbag = []
-        past_known = []
-        for i in range(N):
-            t = P[i]["t"] - t0; pose = poses[i]
-            Rw, pw = rot(pose[2]), pose[:2]
-            suite_fov = lambda g: any(in_wedge(g, pose, sn) for sn in sensors)
-            read_fov = lambda g: any(in_wedge(g, pose, sn) for sn in readgate)
-            live, writes = [], []
-            if "cam" in sensors:
-                for b, sc_, lb in P[i]["props"]["cam"]:
-                    c = Rw @ ctr(b) + pw; live.append((c, lb, sc_))
-                    r_mono = np.hypot(*ctr(b))
-                    if r_mono <= CAM_TRUST:
-                        writes.append((c, sc_, lb))
-                    elif "radar" in sensors or certify:
-                        az_c = np.arctan2(ctr(b)[1], ctr(b)[0])
-                        r_hat = radar_range_at(RPTS[i], az_c, r_mono)
-                        if r_hat is not None:
-                            writes.append((Rw @ (r_hat * np.array([np.cos(az_c), np.sin(az_c)])) + pw,
-                                           sc_, lb))
-            if "radar" in sensors:
-                for b, sc_ in P[i]["props"]["radar"]:
-                    c = Rw @ ctr(b) + pw; live.append((c, "car", sc_))
-                    if sc_ >= WGATE: writes.append((c, sc_, "car"))
-            if "lidar" in sensors:
-                for b, sc_ in P[i]["props"]["lidar"]:
-                    c = Rw @ ctr(b) + pw; live.append((c, "car", sc_)); writes.append((c, sc_, "car"))
-            # ---- identical bank update ----
-            for c, sc_, lb in writes:
-                e = next((e for e in bank if np.hypot(*(e["p"] - c)) < ASSOC), None)
-                if e is None:
-                    bank.append(dict(p=c.copy(), p0=c.copy(), s=sc_, lb=lb, last=t, disp=0.0, n=1))
-                else:
-                    e["p"] = 0.7 * e["p"] + 0.3 * c
-                    e["s"] = max(e["s"], sc_); e["last"] = t; e["n"] += 1
-                    e["disp"] = max(e["disp"], float(np.hypot(*(e["p"] - e["p0"]))))
-            for e in bank:                                      # identical negative evidence
-                trust_here = suite_fov(e["p"]) and (
-                    "radar" in sensors or "lidar" in sensors or
-                    np.hypot(*(rot(pose[2]).T @ (e["p"] - pw))) <= CAM_TRUST)
-                if trust_here and not any(np.hypot(*(e["p"] - c)) < ASSOC for c, _, _ in live):
-                    e["s"] *= NEG
-                    if e["n"] >= 4: e["s"] = max(e["s"], FLOOR)
-            bank = [e for e in bank if e["s"] > 0.12]
-            past_known += [c for c, _, _ in live] + [c for c, _, _ in writes]
-            mem = []                                            # identical gated read
-            for e in bank:
-                tau = TAU_M if e["disp"] > 1.2 else (TAU_S if e["n"] >= NCONF else TAU_U)
-                sc_ = e["s"] * np.exp(-(t - e["last"]) / tau)
-                if sc_ >= EMIT and not any(in_wedge(e["p"], pose, sn) for sn in readgate):
-                    if EMIT_HOOK is None:
-                        mem.append((e["p"], e["lb"], sc_))
-                    else:
-                        out = EMIT_HOOK(e, pose, t, sc_)
-                        if out is not None: mem.append((out[0], out[1], sc_))
-            if cfg == VIZ_CFG:                                  # capture EVERY frame (incl. warm-up)
-                ncam = len(P[i]["props"]["cam"]) if "cam" in sensors else 0
-                camL = [c for c, _, _ in live[:ncam]]
-                radL = [c for c, _, _ in live[ncam:]]
-                gv = []
-                for u in P[i]["union_gt"]:
-                    gc = Rw @ ctr(u["box"]) + pw
-                    if np.hypot(*(rot(pose[2]).T @ (gc - pw))) <= RMAX_EVAL: gv.append(gc)
-                rec = [] if t < WARM else [g for g in gv if not in_wedge(g, pose, "cam")
-                     and any(np.hypot(*(g - c)) <= 2.0 for c, _, _ in mem)]
-                frames_viz.append((i, camL, radL, [c for c, _, _ in mem], gv, rec, t < WARM))
-            if t < WARM or not P[i]["union_gt"]: continue
-            S["qf"] += 1
-            gts = []
-            for u in P[i]["union_gt"]:
-                gc = Rw @ ctr(u["box"]) + pw
-                if np.hypot(*(rot(pose[2]).T @ (gc - pw))) > RMAX_EVAL: continue
-                rad = radius_of(u["label"])
-                h_l = any(np.hypot(*(gc - c)) <= rad for c, _, _ in live)
-                h_m = any(np.hypot(*(gc - c)) <= rad for c, _, _ in mem)
-                gts.append((gc, rad))
-                S["all"] += 1; S["liv"] += h_l; S["lm"] += (h_l or h_m)
-                if suite_fov(gc): S["fov"] += 1; S["fovh"] += h_l
-                if not in_wedge(gc, pose, "cam"):               # STANDARD blind zone (cam wedge)
-                    S["bl"] += 1; S["blm"] += h_m
-                    if any(np.hypot(*(gc - c)) <= 2.5 for c in past_known):
-                        S["n1"] += 1; S["n2"] += h_m
-            for c, _, _ in mem:
-                if not any(np.hypot(*(c - g)) <= 2.5 for g, _ in gts): S["gh"] += 1
-            # ---- prediction-side scoring (precision / F1 / AP): live U memory, greedy by score ----
-            preds = sorted([(p_sc, c) for c, _, p_sc in live] + [(p_sc, c) for c, _, p_sc in mem],
-                           key=lambda x: -x[0])
-            used = np.zeros(len(gts), bool)
-            for p_sc, c in preds:
-                bj, bd = -1, 1e9
-                for j, (g, rad) in enumerate(gts):
-                    if used[j]: continue
-                    d = np.hypot(*(c - g))
-                    if d <= rad and d < bd: bd, bj = d, j
-                if bj >= 0:
-                    used[bj] = True; S["tp"] += 1; apbag.append((p_sc, 1))
-                else:
-                    S["fpd"] += 1; apbag.append((p_sc, 0))
-
-        S["prec"] = S["tp"] / max(1, S["tp"] + S["fpd"])
-        rec_w = S["lm"] / max(1, S["all"])
-        S["f1"] = 2 * S["prec"] * rec_w / max(1e-9, S["prec"] + rec_w)
-        S["ap"] = voc_ap(apbag, S["all"])
-        results[cfg] = S
-        rtr = f"{S['n2']/S['n1']:>9.2f}" if S["n1"] else f"{'--':>9}"
-        bld = f"{S['blm']/S['bl']:>6.2f}" if S["bl"] else f"{'--':>6}"
-        print(f"{cfg:<12} {S['fovh']/max(1,S['fov']):>6.2f} {bld} {rtr} "
-              f"{S['lm']/max(1,S['all']):>6.2f} {S['gh']/max(1,S['qf']):>7.2f} | "
-              f"P {S['prec']:.2f} F1 {S['f1']:.2f} AP {S['ap']:.2f}   "
-              f"({S['fov']}/{S['bl']}/{S['n1']}/{S['all']})")
-
-    if VIZ_CFG and frames_viz:
-        render(win, frames_viz, poses, YAW["cam"], VIZ_CFG)
-    return results
-
-def render(win, FV, poses, yawc, tag):
-    import matplotlib; matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    import tempfile, subprocess, shutil
-    WD = f"{MV}/{win}"
-    zs = np.load(f"{WD}/sensors.npz", allow_pickle=True)
-    pids = zs["pids"]
-    N = len(poses)
-    M = np.vstack([prep(zs["lidar"][k]) @ rot(poses[k, 2]).T + poses[k, :2]
-                   for k in range(0, N, 4)])[::2]
-    VD = f"{WD}/odometry_viz"; os.makedirs(VD, exist_ok=True)          # all window viz in ONE folder
-    td = tempfile.mkdtemp(prefix="cmpflip_")
-    best = max(FV, key=lambda f: len(f[5]))
-    first_q = next(f for f in FV if not f[6])
-    stills = {first_q[0]: "M8_S1_first_query", best[0]: "M8_S2_max_recovered", FV[-1][0]: "M8_S3_last"}
-    for n, (i, camL, radL, mem, gts, rec, warm) in enumerate(FV):
-        fig, ax = plt.subplots(figsize=(7.2, 7.2), dpi=105)
-        ax.scatter(M[:, 1], M[:, 0], s=0.15, c="#DDE2E8", lw=0)
-        pose = poses[i]; a0 = pose[2] + yawc
-        for s_ in (-np.radians(34), np.radians(34)):
-            d = rot(a0 + s_) @ [30, 0]
-            ax.plot([pose[1], pose[1] + d[1]], [pose[0], pose[0] + d[0]], color="orange", lw=1.2)
-        th = np.linspace(pose[2] - np.pi / 2, pose[2] + np.pi / 2, 50)
-        ax.plot(pose[1] + 25 * np.sin(th), pose[0] + 25 * np.cos(th),
-                color="blue", lw=.9, alpha=.45, ls="--")
-        ax.plot(poses[:i + 1, 1], poses[:i + 1, 0], "-", color="#C44", lw=1)
-        for g in gts: ax.scatter(g[1], g[0], marker="s", s=90, facecolor="none",
-                                 edgecolor="red", lw=1.3)
-        for c in radL: ax.scatter(c[1], c[0], marker="x", s=26, color="blue", lw=1.2)
-        for c in camL: ax.scatter(c[1], c[0], marker="o", s=30, color="orange")
-        for c in mem: ax.scatter(c[1], c[0], marker="D", s=26, color="green")
-        for g in rec: ax.scatter(g[1], g[0], marker="o", s=240, facecolor="none",
-                                 edgecolor="green", lw=2.2)
-        ax.set_aspect("equal"); ax.invert_xaxis()
-        ax.set_xlim(M[:, 1].max() + 4, M[:, 1].min() - 4)
-        ax.set_ylim(M[:, 0].min() - 4, M[:, 0].max() + 4)
-        ax.set_title(f"{tag}  pid {int(pids[i])}{'  [WARM-UP]' if warm else ''}  |  "
-                     f"orange=cam o+FOV  blue=radar x+FOV  green=memory D/recovered O ({len(rec)})  "
-                     f"red=GT", fontsize=8)
-        fig.savefig(f"{td}/f{n:04d}.jpg")
-        if i in stills: fig.savefig(f"{VD}/{stills[i]}.png", dpi=130)
-        plt.close(fig)
-    out = f"{td}/flipbook_{tag}.mp4"
-    subprocess.run(["ffmpeg", "-y", "-framerate", "10", "-i", f"{td}/f%04d.jpg",
-                    "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
-                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "24", out],
-                   check=True, capture_output=True)
-    shutil.copy(out, f"{VD}/M8_flipbook_{tag}.mp4"); shutil.rmtree(td)
-    print(f"viz saved to {VD}", flush=True)
-
-
-# ===================== CODEC (was memory_codec.py) =====================
-
-DIM = 8
-SPLIT_T = 0.6          # VAE trained on emissions from the first 60% of the window (by time)
-
-def vec_of(e, pose, t, sc):
-    """entry -> normalised 8-d sender-frame vector (what would be serialised)."""
-    d = rot(pose[2]).T @ (e["p"] - pose[:2])
-    veh = 0.0 if e["lb"] in ("person", "bicycle", "motorcycle") else 1.0
-    return np.array([d[0] / 30, d[1] / 30, sc, (t - e["last"]) / 30,
-                     veh, 1.0 - veh, min(e["n"], 10) / 10, min(e["disp"], 3.0) / 3], np.float32)
-
-def devec(v, pose, lb_fallback="car"):
-    d = np.array([v[0], v[1]]) * 30
-    pw = rot(pose[2]) @ d + pose[:2]
-    lb = "car" if v[4] >= v[5] else "person"
-    return pw, lb
-
-class VAE(nn.Module):
-    def __init__(self, zdim):
-        super().__init__()
-        self.enc = nn.Sequential(nn.Linear(DIM, 64), nn.ReLU(), nn.Linear(64, 64), nn.ReLU())
-        self.mu = nn.Linear(64, zdim); self.lv = nn.Linear(64, zdim)
-        self.dec = nn.Sequential(nn.Linear(zdim, 64), nn.ReLU(), nn.Linear(64, 64), nn.ReLU(),
-                                 nn.Linear(64, DIM))
-        self.zdim = zdim
-
-    def forward(self, x):
-        h = self.enc(x); mu, lv = self.mu(h), self.lv(h)
-        z = mu + torch.randn_like(mu) * torch.exp(0.5 * lv)
-        return self.dec(z), mu, lv
-
-    def roundtrip(self, v):
-        """deterministic encode -> int8 quantise (scale 4sigma->127) -> decode."""
-        with torch.no_grad():
-            mu = self.mu(self.enc(torch.tensor(v[None])))
-            q = torch.clamp(torch.round(mu / 4.0 * 127), -127, 127) * 4.0 / 127
-            return self.dec(q).numpy()[0]
-
-W_POS = 4.0            # position dominates downstream matching -> weighted reconstruction
-
-def train_vae(X, zdim, steps=3000, beta=0.02):
-    m = VAE(zdim); opt = torch.optim.Adam(m.parameters(), lr=2e-3)
-    X = torch.tensor(X)
-    w = torch.ones(DIM); w[0] = w[1] = W_POS
-    for it in range(steps):
-        xb = X[torch.randint(0, len(X), (256,))]
-        xr, mu, lv = m(xb)
-        rec = ((xr - xb) ** 2 * w).mean()
-        kl = (-0.5 * (1 + lv - mu ** 2 - lv.exp())).mean()
-        loss = rec + beta * kl
-        opt.zero_grad(); loss.backward(); opt.step()
-    m.eval()
-    return m
-
-def codec_main(win):
-    global EMIT_HOOK
-    # ---- harvest: collect emission vectors (train = first 60% by time) ----
-    bag_tr, bag_all = [], []
-    t_end = [0.0]
-    def collector(e, pose, t, sc):
-        v = vec_of(e, pose, t, sc)
-        bag_all.append((t, v)); t_end[0] = max(t_end[0], t)
-        return (e["p"], e["lb"])                                # pass-through
-    EMIT_HOOK = collector
-    print("== harvest (camrad-full, pass-through) ==")
-    base = compare_run(win, only="camrad-full")["camrad-full"]
-    t_split = t_end[0] * SPLIT_T
-    Xtr = np.stack([v for t, v in bag_all if t <= t_split])
-    print(f"harvested {len(bag_all)} emissions, {len(Xtr)} train (t <= {t_split:.1f}s)\n")
-
-    # ---- codecs ----
-    def explicit_int8(e, pose, t, sc):
-        v = vec_of(e, pose, t, sc)
-        q = np.clip(np.round(v * 127), -127, 127) / 127         # 8 x int8
-        return devec(q, pose)
-    codecs = {"explicit-fp32": None, "explicit-int8": explicit_int8}
-    for zd in (8, 4, 2):
-        m = train_vae(Xtr, zd)
-        err = []
-        for t, v in bag_all:
-            if t > t_split:
-                r = m.roundtrip(v)
-                err.append(30 * np.hypot(r[0] - v[0], r[1] - v[1]))
-        print(f"latent-{zd}: held-out position reconstruction p50 {np.median(err):.2f} m "
-              f"p90 {np.percentile(err, 90):.2f} m")
-        codecs[f"latent-{zd}"] = (lambda mm: lambda e, pose, t, sc:
-                                  devec(mm.roundtrip(vec_of(e, pose, t, sc)), pose))(m)
-
-    # ---- eval each codec through the full pipeline ----
-    BYTES = {"explicit-fp32": 32, "explicit-int8": 8, "latent-8": 8, "latent-4": 4, "latent-2": 2}
-    print(f"\n{'codec':<14} {'B/entry':>7} {'LIVE':>6} {'BLIND':>6} {'RETRIEVAL':>9} {'WORLD':>6} {'ghosts':>7}")
-    for name, hook in codecs.items():
-        EMIT_HOOK = hook
-        S = compare_run(win, only="camrad-full")["camrad-full"]
-        rtr = S["n2"] / S["n1"] if S["n1"] else 0
-        print(f"{name:<14} {BYTES[name]:>7} {S['fovh']/max(1,S['fov']):>6.2f} "
-              f"{S['blm']/max(1,S['bl']):>6.2f} {rtr:>9.2f} {S['lm']/max(1,S['all']):>6.2f} "
-              f"{S['gh']/max(1,S['qf']):>7.2f}")
-    EMIT_HOOK = None
-
-
-
-
-# ===================== JSCC prototype: noise-tolerant learned code vs explicit+FEC =====================
-# Channel = BSC (bit flips WITHIN delivered packets). Budget-matched at 32 bits/entry:
-#   exp2B-naked   16 b  x,y uint8, no protection      (teleports on MSB flips)
-#   exp2B+Hamming 32 b  x,y uint8 + Hamming(7,4)      (corrects 1 flip / 7-bit block, then cliffs)
-#   latent4-plain 32 b  yesterday's VAE, noise-naive
-#   latent4-JSCC  32 b  trained WITH bit-flips on the code (p ~ U(0, 0.12), straight-through)
-
-def _u8(x):   return np.clip(np.round((np.clip(x, -1, 1) + 1) * 127.5), 0, 255).astype(np.uint8)
-def _un8(b):  return b.astype(np.float32) / 127.5 - 1.0
-
-def bsc(bits, pflip, rng): return bits ^ (rng.random(bits.shape) < pflip)
-
-H_G = np.array([[1,1,0,1],[1,0,1,1],[1,0,0,0],[0,1,1,1],[0,1,0,0],[0,0,1,0],[0,0,0,1]], np.uint8)
-H_H = np.array([[1,0,1,0,1,0,1],[0,1,1,0,0,1,1],[0,0,0,1,1,1,1]], np.uint8)
-
-def hamming_enc(nib):  return (H_G @ nib) % 2
-def hamming_dec(cw):
-    syn = (H_H @ cw) % 2
-    pos = syn[0] + 2 * syn[1] + 4 * syn[2]
-    if pos: cw = cw.copy(); cw[pos - 1] ^= 1
-    return cw[[2, 4, 5, 6]]
-
-def tx_exp(v, pflip, rng, fec):
-    """x,y uint8 -> bits (+Hamming if fec) -> BSC -> decode -> v' (other fields: veh default)."""
-    by = _u8(v[:2])
-    bits = np.unpackbits(by)
-    if fec:
-        nibs = bits.reshape(4, 4)
-        code = np.concatenate([hamming_enc(n) for n in nibs])
-        code = bsc(code, pflip, rng)
-        bits = np.concatenate([hamming_dec(code[i*7:(i+1)*7]) for i in range(4)])
-    else:
-        bits = bsc(bits, pflip, rng)
-    r = np.zeros(DIM, np.float32)
-    r[:2] = _un8(np.packbits(bits)); r[4] = 1.0
-    return r
-
-class JSCC(nn.Module):
-    """deterministic AE, 4-d code, uint8 on the wire, trained with the BSC inside the loop (STE)."""
-    def __init__(self, zdim=4):
-        super().__init__()
-        self.enc = nn.Sequential(nn.Linear(DIM, 64), nn.ReLU(), nn.Linear(64, 64), nn.ReLU(),
-                                 nn.Linear(64, zdim), nn.Tanh())
-        self.dec = nn.Sequential(nn.Linear(zdim, 64), nn.ReLU(), nn.Linear(64, 64), nn.ReLU(),
-                                 nn.Linear(64, DIM))
-        self.zdim = zdim
-
-    def channel(self, z, pflip, rng):
-        by = _u8(z.detach().numpy().ravel())
-        bits = bsc(np.unpackbits(by), pflip, rng)
-        zq = torch.tensor(_un8(np.packbits(bits)).reshape(z.shape))
-        return z + (zq - z).detach()                            # straight-through
-
-def train_jscc(X, steps=4000, pmax=0.12, zdim=4, with_noise=True):
-    m = JSCC(zdim); opt = torch.optim.Adam(m.parameters(), lr=2e-3)
-    rng = np.random.default_rng(0)
-    X = torch.tensor(X); w = torch.ones(DIM); w[0] = w[1] = W_POS
-    for it in range(steps):
-        xb = X[torch.randint(0, len(X), (256,))]
-        z = m.enc(xb)
-        z = m.channel(z, rng.uniform(0, pmax) if with_noise else 0.0, rng)
-        loss = ((m.dec(z) - xb) ** 2 * w).mean()
-        opt.zero_grad(); loss.backward(); opt.step()
-    m.eval()
-    return m
-
-def tx_latent(m, v, pflip, rng):
-    with torch.no_grad():
-        z = m.enc(torch.tensor(v[None]))
-        by = _u8(z.numpy().ravel())
-        bits = bsc(np.unpackbits(by), pflip, rng)
-        zq = torch.tensor(_un8(np.packbits(bits))[None])
-        return m.dec(zq).numpy()[0]
-
-def jscc_main(win):
-    global EMIT_HOOK
-    bag = []
-    def collector(e, pose, t, sc):
-        bag.append(vec_of(e, pose, t, sc)); return (e["p"], e["lb"])
-    EMIT_HOOK = collector
-    print("== harvest ==")
-    compare_run(win, only="camrad-full")
-    X = np.stack(bag)
-    print(f"{len(X)} emission vectors\n== train (plain + JSCC) ==")
-    m_plain = train_jscc(X, with_noise=False)
-    m_jscc = train_jscc(X, with_noise=True)
-    CODECS = {
-        "exp2B-naked(16b)":  lambda v, p, rng: tx_exp(v, p, rng, fec=False),
-        "exp2B+Ham(32b)":    lambda v, p, rng: tx_exp(v, p, rng, fec=True),
-        "latent4-plain(32b)": lambda v, p, rng: tx_latent(m_plain, v, p, rng),
-        "latent4-JSCC(32b)": lambda v, p, rng: tx_latent(m_jscc, v, p, rng),
-    }
-    print(f"\n{'codec':<19} {'pflip':>6} {'BLIND':>6} {'RETRIEVAL':>9} {'WORLD':>6} {'ghosts':>7}")
-    for name, tx in CODECS.items():
-        for pflip in (0.0, 0.02, 0.05, 0.10, 0.15):
-            rng = np.random.default_rng(7)
-            def hook(e, pose, t, sc, tx=tx, pflip=pflip, rng=rng):
-                return devec(tx(vec_of(e, pose, t, sc), pflip, rng), pose)
-            EMIT_HOOK = hook
-            S = compare_run(win, only="camrad-full")["camrad-full"]
-            rtr = S["n2"] / S["n1"] if S["n1"] else 0
-            print(f"{name:<19} {pflip:>6.2f} {S['blm']/max(1,S['bl']):>6.2f} {rtr:>9.2f} "
-                  f"{S['lm']/max(1,S['all']):>6.2f} {S['gh']/max(1,S['qf']):>7.2f} | "
-                  f"P {S['prec']:.2f} F1 {S['f1']:.2f} AP {S['ap']:.2f}", flush=True)
-    EMIT_HOOK = None
-
-# ===================== AWGN analog channel: DeepJSCC vs digital (16-QAM) at matched channel uses =====================
-# The code vector IS the transmitted waveform: z in R^4 (tanh), power-normalised per entry
-# (E|symbol|^2 = 1), y = z + AWGN(sigma), decoder recovers from y directly. Digital baselines modulate
-# the explicit bits onto the SAME channel: 16-QAM (4 bits/symbol, unit avg power, hard demod).
-#   analog-JSCC      4 channel uses   trained with SNR ~ U(0, 20) dB in the loop
-#   16QAM-naked      4 channel uses   16-bit x,y payload
-#   16QAM+Hamming    8 channel uses   28-bit protected payload (corrects 1 flip / block)
-
-QAM = np.array([-3, -1, 1, 3], np.float32) / np.sqrt(5)         # 2-bit levels, UNIT power per real symbol
-                                                                # (matches the analog code's E|sym|^2=1)
-
-def qam_mod(bits):
-    sym = []
-    for i in range(0, len(bits), 4):
-        b = bits[i:i + 4]
-        sym += [QAM[b[0] * 2 + b[1]], QAM[b[2] * 2 + b[3]]]     # I, Q as two reals
-    return np.array(sym, np.float32)
-
-def qam_demod(sig):
-    bits = []
-    for v in sig:
-        k = int(np.argmin(np.abs(QAM - v)))
-        bits += [k // 2, k % 2]
-    return np.array(bits, np.uint8)
-
-def tx_exp_awgn(v, sigma, rng, fec):
-    by = _u8(v[:2]); bits = np.unpackbits(by)
-    if fec:
-        bits = np.concatenate([hamming_enc(bits.reshape(4, 4)[i]) for i in range(4)])
-        bits = np.concatenate([bits, np.zeros(4, np.uint8)])    # pad 28 -> 32 bits = 8 QAM symbols x2
-    sig = qam_mod(bits)
-    y = sig + rng.normal(0, sigma, sig.shape).astype(np.float32)
-    rb = qam_demod(y)
-    if fec:
-        rb = np.concatenate([hamming_dec(rb[i * 7:(i + 1) * 7]) for i in range(4)])
-    r = np.zeros(DIM, np.float32)
-    r[:2] = _un8(np.packbits(rb[:16])); r[4] = 1.0
-    return r
-
-class AJSCC(nn.Module):
-    """analog DeepJSCC: 4 real symbols, per-entry power normalisation, AWGN in the training loop."""
-    def __init__(self, k=4):
-        super().__init__()
-        self.enc = nn.Sequential(nn.Linear(DIM, 64), nn.ReLU(), nn.Linear(64, 64), nn.ReLU(),
-                                 nn.Linear(64, k))
-        self.dec = nn.Sequential(nn.Linear(k, 64), nn.ReLU(), nn.Linear(64, 64), nn.ReLU(),
-                                 nn.Linear(64, DIM))
-        self.k = k
-
-    def norm(self, z):                                          # E|symbol|^2 = 1 per entry
-        return z * np.sqrt(self.k) / (z.norm(dim=-1, keepdim=True) + 1e-8)
-
-def train_ajscc(X, steps=4000, k=4, with_noise=True):
-    m = AJSCC(k); opt = torch.optim.Adam(m.parameters(), lr=2e-3)
-    X = torch.tensor(X); w = torch.ones(DIM); w[0] = w[1] = W_POS
-    for it in range(steps):
-        xb = X[torch.randint(0, len(X), (256,))]
-        z = m.norm(m.enc(xb))
-        snr = np.random.uniform(-12, 15) if with_noise else 40.0   # 40 dB ~ clean (naive)
-        y = z + torch.randn_like(z) * float(10 ** (-snr / 20))
-        loss = ((m.dec(y) - xb) ** 2 * w).mean()
-        opt.zero_grad(); loss.backward(); opt.step()
-    m.eval()
-    return m
-
-def tx_digjscc_qam(m, v, sigma, rng):
-    """REAL digital chain for the learned code: z -> 32 bits -> 8 QAM symbols -> AWGN -> demod -> decode.
-    (m = the BSC-trained digital JSCC; demod errors ARE the bit flips it was trained for.)"""
-    with torch.no_grad():
-        z = m.enc(torch.tensor(v[None]))
-        bits = np.unpackbits(_u8(z.numpy().ravel()))
-        y = qam_mod(bits) + rng.normal(0, sigma, 16).astype(np.float32)
-        zq = torch.tensor(_un8(np.packbits(qam_demod(y)))[None])
-        return m.dec(zq).numpy()[0]
-
-def tx_ajscc(m, v, sigma, rng):
-    with torch.no_grad():
-        z = m.norm(m.enc(torch.tensor(v[None])))
-        y = z + torch.tensor(rng.normal(0, sigma, (1, m.k)).astype(np.float32))
-        return m.dec(y).numpy()[0]
-
-def awgn_main(win):
-    global EMIT_HOOK
-    bag = []
-    def collector(e, pose, t, sc):
-        bag.append(vec_of(e, pose, t, sc)); return (e["p"], e["lb"])
-    EMIT_HOOK = collector
-    print("== harvest ==")
-    compare_run(win, only="camrad-full")
-    X = np.stack(bag)
-    print(f"{len(X)} emission vectors\n== train analog JSCC ==")
-    m = train_ajscc(X)
-    m_naive = train_ajscc(X, with_noise=False)
-    m_dig = train_jscc(X, with_noise=True)                     # flip-trained digital latent
-    CODECS = {"analog-JSCC(4use)": lambda v, s_, rng: tx_ajscc(m, v, s_, rng),
-              "analog-naive(4use)": lambda v, s_, rng: tx_ajscc(m_naive, v, s_, rng),
-              "digJSCC-QAM(8use)": lambda v, s_, rng: tx_digjscc_qam(m_dig, v, s_, rng),
-              "16QAM-naked(4use)": lambda v, s_, rng: tx_exp_awgn(v, s_, rng, fec=False),
-              "16QAM+Ham(8use)":   lambda v, s_, rng: tx_exp_awgn(v, s_, rng, fec=True)}
-    print(f"\n{'codec':<18} {'SNR dB':>6} {'BLIND':>6} {'RETRIEVAL':>9} {'WORLD':>6} {'ghosts':>7}")
-    for name, tx in CODECS.items():
-        for snr in (10, 5, 0, -5, -10):
-            sigma = float(10 ** (-snr / 20))
-            rng = np.random.default_rng(7)
-            def hook(e, pose, t, sc, tx=tx, sigma=sigma, rng=rng):
-                return devec(tx(vec_of(e, pose, t, sc), sigma, rng), pose)
-            EMIT_HOOK = hook
-            S = compare_run(win, only="camrad-full")["camrad-full"]
-            rtr = S["n2"] / S["n1"] if S["n1"] else 0
-            print(f"{name:<18} {snr:>6} {S['blm']/max(1,S['bl']):>6.2f} {rtr:>9.2f} "
-                  f"{S['lm']/max(1,S['all']):>6.2f} {S['gh']/max(1,S['qf']):>7.2f} | "
-                  f"P {S['prec']:.2f} F1 {S['f1']:.2f} AP {S['ap']:.2f}", flush=True)
-    EMIT_HOOK = None
-
-def qam_main(win):
-    global EMIT_HOOK
-    """CLEAN ABLATION at fixed modulation: everything rides 16-QAM through the same AWGN chain;
-    only the CODING varies (explicit / explicit+FEC / learned). Verifies the encoder saves QAM."""
-    bag = []
-    def collector(e, pose, t, sc):
-        bag.append(vec_of(e, pose, t, sc)); return (e["p"], e["lb"])
-    EMIT_HOOK = collector
-    print("== harvest ==")
-    compare_run(win, only="camrad-full")
-    X = np.stack(bag)
-    print(f"{len(X)} emission vectors\n== train flip-trained digital latent ==")
-    m_dig = train_jscc(X, with_noise=True)
-    m_dig_naive = train_jscc(X, with_noise=False)
-    CODECS = {"16QAM explicit naked (4use)": lambda v, s_, rng: tx_exp_awgn(v, s_, rng, fec=False),
-              "16QAM explicit+Hamming (8use)": lambda v, s_, rng: tx_exp_awgn(v, s_, rng, fec=True),
-              "16QAM learned noise-naive (8use)": lambda v, s_, rng: tx_digjscc_qam(m_dig_naive, v, s_, rng),
-              "16QAM learned noise-trained (8use)": lambda v, s_, rng: tx_digjscc_qam(m_dig, v, s_, rng)}
-    print(f"\n{'codec':<34} {'SNR dB':>6} {'BLIND':>6} {'RETRIEVAL':>9} {'WORLD':>6} {'ghosts':>7}")
-    for name, tx in CODECS.items():
-        for snr in (10, 5, 0, -5, -10):
-            sigma = float(10 ** (-snr / 20))
-            rng = np.random.default_rng(7)
-            def hook(e, pose, t, sc, tx=tx, sigma=sigma, rng=rng):
-                return devec(tx(vec_of(e, pose, t, sc), sigma, rng), pose)
-            EMIT_HOOK = hook
-            S = compare_run(win, only="camrad-full")["camrad-full"]
-            rtr = S["n2"] / S["n1"] if S["n1"] else 0
-            print(f"{name:<34} {snr:>6} {S['blm']/max(1,S['bl']):>6.2f} {rtr:>9.2f} "
-                  f"{S['lm']/max(1,S['all']):>6.2f} {S['gh']/max(1,S['qf']):>7.2f} | "
-                  f"P {S['prec']:.2f} F1 {S['f1']:.2f} AP {S['ap']:.2f}", flush=True)
-    EMIT_HOOK = None
-
-
 # ===================== CLI =====================
 if __name__ == "__main__":
     if len(sys.argv) < 2 or sys.argv[1] not in ("odometry", "detect", "memory", "compare", "codec"):
@@ -1442,7 +1620,9 @@ if __name__ == "__main__":
     elif cmd == "compare":
         compare_run(win)
     elif cmd == "codec":
-        if "jscc" in rest: jscc_main(win)
-        elif "qam" in rest: qam_main(win)
-        elif "awgn" in rest: awgn_main(win)
+        study = next((k for k in CODEC_STUDIES if k in rest), None)
+        if study: codec_study(win, **CODEC_STUDIES[study])   # jscc | qam | awgn — unified, config-driven
+        elif "diag" in rest: diag_main(ALLWINS)              # route-split diagnostics across all windows
+        elif "gtmem" in rest: gtmem_main(ALLWINS)            # GT-in-memory upper bound only (fast)
+        elif "prcurve" in rest: prcurve_main(ALLWINS)        # blind-zone PR curves -> pr_blindzone.png
         else: codec_main(win)

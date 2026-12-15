@@ -27,22 +27,178 @@ Train: python camera_detector.py [mixed|dayfull] [stride]
 Both modes share the identical architecture, losses, candidate matching, and held-out diagnostics.
 Use:   LF_CAM_BACKEND=mono python precompute_proposals.py
 """
-import os, numpy as np, torch, torch.nn as nn, torch.nn.functional as F
-import camera_proposals as CP
+import os, json, numpy as np, torch, torch.nn as nn, torch.nn.functional as F
+import boxes as BX
 HERE = os.path.dirname(os.path.abspath(__file__)); torch.manual_seed(0)
+CODE = os.path.abspath(os.path.join(HERE, "..", "..", "..", ".."))
 PERSONISH = {1, 2, 4}        # COCO ids person/bicycle/motorcycle: different size prior than cars
 CAND_THR = 0.25              # DETR query candidate threshold (low on purpose -- OUR cls head sets the final score)
-EMIT_THR = 0.5               # trained score needed to emit a detection
+EMIT_THR = 0.5               # OPERATING emit for deployment/viz (clean boxes); pass emit_thr=EMIT_THR to get it.
+# AP = area under the FULL PR curve, so propose() emits the whole low-score tail BY DEFAULT (EVAL_EMIT_THR) -- the
+# eval proposal cache must not truncate the camera curve. Env LF_CAM_EMIT overrides (set 0.5 to reproduce old numbers).
+EVAL_EMIT_THR = float(os.environ.get("LF_CAM_EMIT", "0.05"))
+
+# ======================= camera proposals: 2D detector (DETR/YOLO) -> BEV via D435 depth-lift =======================
+# The camera subsystem is independent of the Ouster lidar: it detects in RGB and localises each box in BEV using the
+# D435's OWN IR depth (depth-pixel back-projection through the depth intrinsics, then camera_to_lidar). In smoke the
+# D435 IR depth scatters just like the camera, so a box may fail to localise (no valid depth) -> dropped. That's
+# realistic, and keeps "did the camera see it" separate from "did the lidar see it".
+# propose_backend(frame) -> list of dict(bev_box=[fmin,lmin,fmax,lmax], score, label, bbox2d). Backend chosen by
+# LF_CAM_BACKEND env ("detr" default, "yolo" fallback).
+# REAL per-capture calibration (the benchmark_v1 calib is a generic same-rig placeholder with a bad extrinsic; the
+# per-capture calibration.json carries the actual camera_to_lidar used to make the GT). 05.11 is good, 05.08 is ~45 off.
+REAL_CALIB = {"2026.05.11": os.path.join(CODE, "sync", "res", "2026.05.11", "21.37.07", "calibration.json"),
+              "2026.05.08": os.path.join(CODE, "sync", "res", "2026.05.08", "17-34-27", "calibration.json")}
+# Which extrinsic key to use per capture, from a depth-lift A/B against union GT (hit = nearest proposal <= 2 m):
+#   05.08: manual 16% (median 5.9 m, R ~45deg off) vs ICP auto 48% (2.2 m)      -> auto
+#   05.11: manual 48% (2.0 m) vs PnP auto 24% (3.3 m)                           -> manual
+# 05.11's hand-picked fit absorbed the D435 depth bias (it was solved THROUGH depth), so it beats the geometrically
+# correct PnP auto on the depth-lift path; 05.08's hand-pick is simply wrong (4 correspondences, RMS 1.3 m).
+CALIB_KEY = {"2026.05.11": "camera_to_lidar", "2026.05.08": "camera_to_lidar_auto"}
+EXTRACT = {"2026.05.11": os.path.expanduser("~/CMU/Research/mobile_data_local/2026.05.11/camera_extracted"),
+           "2026.05.08": os.path.expanduser("~/CMU/Research/mobile_data_local/2026.05.08/camera_extracted")}
+VEHICLE_PERSON_COCO = {1, 2, 3, 4, 6, 8}   # person, bicycle, car, motorcycle, bus, truck
+_calib = {}; _camidx = {}
+
+def calib(seq):
+    if seq not in _calib:
+        cb = json.load(open(REAL_CALIB[seq]))
+        cb["camera_to_lidar"] = cb[CALIB_KEY[seq]]
+        _calib[seq] = cb
+    return _calib[seq]
+
+def _cam_index(seq):
+    if seq not in _camidx:
+        _camidx[seq] = np.load(os.path.join(EXTRACT[seq], "camera_index.npz"), allow_pickle=True)
+    return _camidx[seq]
+
+def aligned_depth(seq, cam_color_idx):
+    """Depth frame (848,480 uint16 mm) temporally aligned to the given COLOR index, via the extracted index."""
+    import cv2
+    ix = _cam_index(seq); ct, dt = ix["color_ts"], ix["depth_ts"]
+    if cam_color_idx < 0 or cam_color_idx >= len(ct) or len(dt) == 0: return None
+    di = int(np.argmin(np.abs(dt - ct[cam_color_idx])))
+    p = os.path.join(EXTRACT[seq], "depth", f"{di:06d}.png")
+    if not os.path.exists(p): return None
+    return cv2.imread(p, cv2.IMREAD_UNCHANGED)
+
+def lift_box(bbox2d, depth, cb, win=9):
+    """COLOR box -> BEV box using D435 depth. Returns [fmin,lmin,fmax,lmax] or None if no valid depth."""
+    ci = cb["color_intrinsics"]; di = cb["intrinsics"]; T = np.array(cb["camera_to_lidar"], float)
+    cx_c, cy_c, fx_c, fy_c = ci["cx"], ci["cy"], ci["fx"], ci["fy"]
+    cx_d, cy_d, fx_d, fy_d = di["cx"], di["cy"], di["fx"], di["fy"]; sc = cb.get("depth_scale", 0.001)
+    x0, y0, x1, y1 = bbox2d; uc = (x0 + x1) / 2; vc = (y0 + y1) / 2
+    ud = int(round((uc - cx_c) / fx_c * fx_d + cx_d)); vd = int(round((vc - cy_c) / fy_c * fy_d + cy_d))
+    H, W = depth.shape
+    if not (0 <= vd < H and 0 <= ud < W): return None
+    patch = depth[max(0, vd - win):vd + win, max(0, ud - win):ud + win].astype(float) * sc
+    valid = patch[(patch > 0.3) & (patch < 40)]
+    if valid.size < 5: return None
+    d = float(np.median(valid))
+    def to_lidar(u, v):                                   # depth pixel + d -> lidar (fwd,lat)
+        X = (u - cx_d) / fx_d * d; Y = (v - cy_d) / fy_d * d; Z = d
+        p = T @ np.array([X, Y, Z, 1.0]); return p[0], p[1]
+    fwd, lat = to_lidar(ud, vd)
+    # BEV extent from the 2D box width/height at depth d (metric), mapped through fx_d scale
+    wpx = (x1 - x0) / fx_c * fx_d; wm = wpx / fx_d * d                     # lateral extent (m)
+    wm = float(np.clip(wm, 1.0, 6.0)); ext = wm / 2
+    return [fwd - ext, lat - ext, fwd + ext, lat + ext]
+
+def lift_box_frustum(bbox2d, lidar_pts, cb):
+    """COLOR box -> BEV box via LIDAR FRUSTUM: project the frame's lidar into the camera (inv camera_to_lidar +
+    colour intrinsics), keep points inside the 2D box, take the NEAREST-cluster median (fwd,lat). Robust to the
+    extrinsic's translation error (uses real lidar positions) and consistent with how the benchmark GT was made.
+    Returns [fmin,lmin,fmax,lmax] or None if <3 lidar points fall in the box (e.g. smoke-scattered lidar)."""
+    if lidar_pts is None or len(lidar_pts) == 0: return None
+    ci = cb["color_intrinsics"]; T = np.array(cb["camera_to_lidar"], float); Tinv = np.linalg.inv(T)
+    fx, fy, cx, cy = ci["fx"], ci["fy"], ci["cx"], ci["cy"]
+    P = np.asarray(lidar_pts, float)[:, :3]                               # lidar frame: x=fwd, y=lat, z=up
+    Pc = (Tinv @ np.c_[P, np.ones(len(P))].T).T[:, :3]                    # -> camera frame (X right, Y down, Z fwd)
+    Z = Pc[:, 2]; front = Z > 0.5
+    u = fx * Pc[:, 0] / np.where(front, Z, 1.0) + cx
+    v = fy * Pc[:, 1] / np.where(front, Z, 1.0) + cy
+    x0, y0, x1, y1 = bbox2d
+    inb = front & (u >= x0) & (u <= x1) & (v >= y0) & (v <= y1)
+    if inb.sum() < 3: return None
+    sel = P[inb]; rng = np.linalg.norm(sel[:, :2], axis=1)
+    rmin = np.percentile(rng, 10); near = sel[rng <= rmin + 2.5]          # FOREGROUND cluster (object, not background through the box)
+    if len(near) < 3: near = sel[rng <= np.percentile(rng, 30)]
+    if len(near) < 3: near = sel
+    fwd = float(np.median(near[:, 0])); lat = float(np.median(near[:, 1])); ext = 1.0
+    return [fwd - ext, lat - ext, fwd + ext, lat + ext]
+
+# ---------------- 2D detector backends (for propose_backend) ----------------
+_det = {}
+def _detector(backend):
+    if backend in _det: return _det[backend]
+    if backend == "detr":
+        import torch
+        from transformers import DetrForObjectDetection, DetrImageProcessor
+        proc = DetrImageProcessor.from_pretrained("facebook/detr-resnet-50")
+        model = DetrForObjectDetection.from_pretrained("facebook/detr-resnet-50").eval()
+        def run(img):
+            inp = proc(images=img, return_tensors="pt")
+            with torch.no_grad(): out = model(**inp)
+            tgt = torch.tensor([img.shape[:2]])
+            r = proc.post_process_object_detection(out, target_sizes=tgt, threshold=0.5)[0]
+            return [(b.tolist(), float(s), int(l)) for b, s, l in zip(r["boxes"], r["scores"], r["labels"])
+                    if int(l) in VEHICLE_PERSON_COCO]
+        _det[backend] = run
+    elif backend == "yolo":
+        from ultralytics import YOLO
+        y = YOLO(os.path.join(CODE, "yolov8n.pt")) if os.path.exists(os.path.join(CODE, "yolov8n.pt")) else YOLO("yolov8n.pt")
+        def run(img):
+            res = y.predict(img[:, :, ::-1], verbose=False, conf=0.3)[0]  # RGB->BGR for cv-based YOLO
+            out = []
+            for b in res.boxes:
+                cls = int(b.cls);
+                if cls in {0, 1, 2, 3, 5, 7}:  # coco person/bicycle/car/motorcycle/bus/truck
+                    out.append((b.xyxy[0].tolist(), float(b.conf), cls))
+            return out
+        _det[backend] = run
+    else:
+        raise ValueError(backend)
+    return _det[backend]
+
+def propose_backend(frame, backend=None, localize=None):
+    """2D-detector-backend proposals (DETR/YOLO) depth-lifted to BEV -- the self-contained camera subsystem used by
+    precompute. Distinct from propose() below, which scores DETR QUERY embeddings through the trained heads.
+    localize: 'frustum' (lidar frustum, default -- robust to the bad extrinsic, GT-consistent) or 'depth' (D435)."""
+    backend = backend or os.environ.get("LF_CAM_BACKEND", "detr")
+    # depth-lift is the default: it keeps the camera subsystem self-contained (D435's own depth), which the per-modality
+    # invisibility analysis needs. With the per-capture CALIB_KEY extrinsics it hits ~48% of union GT on both day and
+    # night. 'frustum' localises better (~65%, lidar has range the D435 lacks beyond ~15-20 m) but borrows lidar
+    # geometry, entangling "camera saw it" with "lidar saw it" exactly in the glare/smoke conditions under study.
+    localize = localize or os.environ.get("LF_CAM_LOCALIZE", "depth")
+    run = _detector(backend); cb = calib(frame["seq"])
+    depth = aligned_depth(frame["seq"], frame["cam_idx"]) if localize == "depth" else None
+    dets = run(frame["cam"])
+    out = []
+    for bbox2d, score, label in dets:
+        if localize == "frustum":
+            bev = lift_box_frustum(bbox2d, frame.get("lidar_pts"), cb)
+        else:
+            bev = lift_box(bbox2d, depth, cb) if depth is not None else None
+        if bev is not None:
+            out.append(dict(bev_box=bev, score=score, label=label, bbox2d=bbox2d))
+    return out
 
 # ---------------- geometry ----------------
 _geo = {}
 def geo_calib(seq):
-    """Calib for PROJECTION/BEARING: always the auto (ICP/PnP) extrinsic. The 05.11 manual key in CP.CALIB_KEY is
+    """Calib for PROJECTION/BEARING: always the auto (ICP/PnP) extrinsic. The 05.11 manual key in CALIB_KEY is
     right for the depth-lift (it was solved THROUGH the D435 depth, absorbing its bias) but geometrically wrong as
     a projector (frustum A/B: 7% GT hit vs 65% with auto) -- training labels made with it go blind at night."""
     if seq not in _geo:
-        import json
-        cb = dict(json.load(open(CP.REAL_CALIB[seq])))
+        try:
+            cb = dict(json.load(open(REAL_CALIB[seq])))                  # canonical res/ copy
+        except Exception:                                               # Google Drive stall/placeholder
+            cb = None                                                   # -> local benchmark-pack copy
+            for base in ("benchmark_v1_val", "benchmark_v1_train", "benchmark_v1_test", "benchmark_v1_gold"):
+                p = os.path.expanduser(f"~/CMU/Research/mobile_data_local/{base}/{seq}.json")
+                if os.path.exists(p):
+                    cb = dict(json.load(open(p))); break
+            if cb is None: raise
         cb["camera_to_lidar"] = cb["camera_to_lidar_auto"]
         _geo[seq] = cb
     return _geo[seq]
@@ -125,7 +281,7 @@ def detr_queries(img, thr=CAND_THR):
     H, W = img.shape[:2]; res = []
     for qi in range(probs.shape[0]):
         p, cls = probs[qi].max(0)
-        if int(cls) not in CP.VEHICLE_PERSON_COCO or float(p) < thr: continue
+        if int(cls) not in VEHICLE_PERSON_COCO or float(p) < thr: continue
         cx, cy, w, h = out.pred_boxes[0, qi].numpy()
         res.append(dict(q=emb[qi].numpy(), score=float(p), label=int(cls),
                         bbox2d=[(cx - w / 2) * W, (cy - h / 2) * H, (cx + w / 2) * W, (cy + h / 2) * H]))
@@ -153,8 +309,11 @@ class DetrHeads(nn.Module):
         return self.cls(x).squeeze(-1), self.reg(x)
 
 def gated_range(reg, geom):
-    """reg (N,4), geom (N,10) -> range (N,). Blends measured box depth (geom[:,8:10] = log d, valid) with mono."""
+    """reg (N,4), geom (N,10) -> range (N,). Blends measured box depth (geom[:,8:10] = log d, valid) with mono.
+    LF_CAM_DIRECT=1: skip the gate-blend and regress range DIRECTLY (reg[0]); D435 depth stays an INPUT feature
+    (geom[:,8:10]) the head may use, but the final range is a single supervised prediction, not a copy of the sensor."""
     r_mono = torch.exp(reg[:, 0].clamp(-1, 4.5))
+    if os.environ.get("LF_CAM_DIRECT"): return r_mono
     d = torch.exp(geom[:, 8]) * geom[:, 9]
     gate = torch.sigmoid(reg[:, 3]) * geom[:, 9]
     return gate * d + (1 - gate) * r_mono
@@ -176,7 +335,7 @@ def build_dataset(frames, z0, total=None):
     Q, Gf, y, rm, rt = [], [], [], [], []
     for n, f in enumerate(frames):
         cb = geo_calib(f["seq"]); H, W = f["cam"].shape[:2]
-        depth = CP.aligned_depth(f["seq"], f["cam_idx"])
+        depth = aligned_depth(f["seq"], f["cam_idx"])
         gts = []
         for u in f["union_gt"]:
             # 2D box for candidate matching: NATIVE bbox_xyxy when a member has one (tight, labelling-time truth);
@@ -215,35 +374,41 @@ SEQCFG = {
                        excl=("test_glare", "test_glare_verified", "test_clear")),
 }
 
-def labeled_frames(seq, stride=5, guard=50):
-    """Lazy frame dicts for ALL labelled pids of `seq` (train+val labels), images from the extracted jpgs.
-    Excludes the seq's held-out label splits, ALL L2 benchmark pids (those come from data_l2 separately),
-    and a +/-guard band around L2 TEST pids. -> (generator, count)."""
+def labeled_frames(seq, stride=5, guard=50, read=("train", "val"), hold_out=True, extra_guard=()):
+    """Lazy frame dicts for the labelled pids of `seq` from the benchmark_v1 `read` splits, images from the
+    extracted jpgs, GT via data_l2's benchmark->union_gt converter. Same loader for any split -- only `read`
+    changes. hold_out=True (TRAINING): also drop the seq's held-out test splits, ALL L2 benchmark pids, and a
+    +/-guard band around L2 TEST pids. hold_out=False (EVALUATING a test split): keep every labelled pid in
+    `read` as-is. `extra_guard` = extra pids (e.g. the verified-eval set) to also exclude within +/-guard, so a
+    held-out eval that lives in THIS seq doesn't leak via a near-neighbour training frame. -> (generator, count)."""
     import csv, json, pickle
     CODE = os.path.abspath(os.path.join(HERE, "..", "..", "..", ".."))
     cfg = SEQCFG[seq]
     RES = os.path.join(CODE, "sync", "res", *cfg["res"])
     LAB = os.path.join(CODE, "sync", "res", "benchmark_v1", "labels")
-    import data_l2
-    P = pickle.load(open(f"{HERE}/proposals_l2.pkl", "rb")); trp = data_l2.load_split()
+    import data as data_l2
     pref = seq[5:7] + seq[8:10]
-    l2_pids = {f["pid"] for f in P["frames"] if f["seq"] == seq}
-    test_pids = [p for p in l2_pids if p not in trp]
     lab = {}
-    for fn in ("train", "val"):
+    for fn in read:
         for k, v in json.load(open(os.path.join(LAB, fn + ".json"))).items():
             if k.startswith(pref): lab.setdefault(k, []).extend(v)
-    excl = set()
-    for fn in cfg["excl"]:
-        fp = os.path.join(LAB, fn + ".json")
-        if os.path.exists(fp):
-            excl |= {k for k in json.load(open(fp)) if k.startswith(pref)}
     pairs = {int(r["pair_idx"]): int(r["camera_color_idx"])
              for r in csv.DictReader(open(os.path.join(RES, "camera_sync_pairs.csv")))}
-    pids = [int(s.split("_")[1]) for s in sorted(lab)
-            if s not in excl and int(s.split("_")[1]) in pairs
-            and int(s.split("_")[1]) not in l2_pids
-            and not any(abs(int(s.split("_")[1]) - t) <= guard for t in test_pids)][::stride]
+    if hold_out:
+        P = pickle.load(open(f"{HERE}/eval_artifacts/proposals/proposals_l2.pkl", "rb")); trp = data_l2.load_split()
+        l2_pids = {f["pid"] for f in P["frames"] if f["seq"] == seq}
+        test_pids = [p for p in l2_pids if p not in trp]
+        excl = set()
+        for fn in cfg["excl"]:
+            fp = os.path.join(LAB, fn + ".json")
+            if os.path.exists(fp):
+                excl |= {k for k in json.load(open(fp)) if k.startswith(pref)}
+        def keep(s, p): return (s not in excl and p in pairs and p not in l2_pids
+                                and not any(abs(p - t) <= guard for t in test_pids)
+                                and not any(abs(p - g) <= guard for g in extra_guard))
+    else:
+        def keep(s, p): return p in pairs
+    pids = [int(s.split("_")[1]) for s in sorted(lab) if keep(s, int(s.split("_")[1]))][::stride]
     def gen():
         import cv2
         for p in pids:
@@ -251,7 +416,7 @@ def labeled_frames(seq, stride=5, guard=50):
             if not os.path.exists(fp): fp = fp[:-3] + "png"
             img = cv2.imread(fp)
             if img is None: continue
-            yield dict(cam=cv2.cvtColor(img, cv2.COLOR_BGR2RGB), cam_idx=pairs[p], seq=seq,
+            yield dict(cam=cv2.cvtColor(img, cv2.COLOR_BGR2RGB), cam_idx=pairs[p], seq=seq, pid=p,
                        union_gt=data_l2._union(data_l2._gt_for(f"{pref}_{p:06d}", lab)))
     return gen(), len(pids)
 
@@ -276,8 +441,9 @@ def train(tr_frames, z0, epochs=200, lr=1e-3, total=None):
         # which let the net compress far ranges toward the dataset prior (measured -7..-21 m at 20-37 m true).
         lrng = (torch.abs(gated_range(rg, Gt) - r_true) * rmt).sum() / rmt.sum().clamp(1)
         lext = (F.l1_loss(rg[:, 1:3], rtt[:, 1:3], reduction="none").mean(1) * rmt).sum() / rmt.sum().clamp(1)
-        lgate = (F.binary_cross_entropy_with_logits(rg[:, 3], gate_target, reduction="none") * gmask
-                 ).sum() / gmask.sum().clamp(1)
+        lgate = (torch.zeros(()) if os.environ.get("LF_CAM_DIRECT") else            # direct: reg[3] unused, no gate loss
+                 (F.binary_cross_entropy_with_logits(rg[:, 3], gate_target, reduction="none") * gmask
+                  ).sum() / gmask.sum().clamp(1))
         loss = lcls + 0.5 * lrng + lext + 0.3 * lgate
         opt.zero_grad(); loss.backward(); opt.step()
         if ep % 50 == 0 or ep == epochs - 1:
@@ -287,17 +453,19 @@ def train(tr_frames, z0, epochs=200, lr=1e-3, total=None):
 
 # ---------------- inference ----------------
 def load_nets(path=None):
-    ck = torch.load(path or f"{HERE}/camera_detr.pt", map_location="cpu")
+    ck = torch.load(path or f"{HERE}/checkpoints/camera_detr.pt", map_location="cpu")
     heads = DetrHeads(); heads.load_state_dict(ck["heads"]); heads.eval()
     return heads, ck["z0"]
 
 @torch.no_grad()
-def propose(frame, nets):
+def propose(frame, nets, emit_thr=None):
     """frame -> [dict(bev_box, score, label, bbox2d)]: DETR queries scored by OUR cls head, localised by OUR
-    range/extent regression + analytic bearing, BEV-NMS'd (duplicate DETR queries on one object)."""
+    range/extent regression + analytic bearing, BEV-NMS'd (duplicate DETR queries on one object).
+    emit_thr defaults to EVAL_EMIT_THR (full-curve, for AP); pass EMIT_THR for the clean operating-point set."""
     heads, z0 = nets
+    if emit_thr is None: emit_thr = EVAL_EMIT_THR
     cb = geo_calib(frame["seq"]); H, W = frame["cam"].shape[:2]; out = []
-    depth = CP.aligned_depth(frame["seq"], frame["cam_idx"])
+    depth = aligned_depth(frame["seq"], frame["cam_idx"])
     # dedupe duplicate DETR queries in 2D (same object -> near-identical 2D box; distinct neighbours don't overlap)
     cands = sorted(detr_queries(frame["cam"]), key=lambda c: -c["score"])
     kept = []
@@ -307,8 +475,10 @@ def propose(frame, nets):
         gt_ = torch.tensor(np.array([geom_feat(c["bbox2d"], c["score"], c["label"], (H, W),
                                                cb, z0[frame["seq"]], depth)], np.float32))
         cl, rg = heads(torch.tensor(c["q"][None]), gt_)
-        p = float(torch.sigmoid(cl))
-        if p < EMIT_THR: continue
+        # score = OUR cls head (default) or the frozen DETR's native COCO class score (LF_CAM_NATIVE_CLS=1 -> drop
+        # the cls head, keep only the reg head for the BEV lift; tests whether the trained cls head earns its place)
+        p = float(c["score"]) if os.environ.get("LF_CAM_NATIVE_CLS") else float(torch.sigmoid(cl))
+        if p < emit_thr: continue
         r = float(gated_range(rg, gt_)[0])
         wf, wl = np.exp(rg.numpy()[0][1:3])
         az = bearing((c["bbox2d"][0] + c["bbox2d"][2]) / 2, cb)
@@ -325,18 +495,27 @@ def _iou2d(a, b):
     return inter / u if u > 0 else 0.0
 
 if __name__ == "__main__":
-    import sys, data_l2
+    import sys, data
+    dataset = "data_l2"                                 # --dataset data_l2 (default) | data_verified
+    if "--dataset" in sys.argv:
+        i = sys.argv.index("--dataset"); dataset = sys.argv[i + 1]; del sys.argv[i:i + 2]
+    data_l2 = data.variant(dataset)                     # chosen dataset module (data_l2 by default)
     mode = sys.argv[1] if len(sys.argv) > 1 else "mixed"
+    VG = "vguard" in sys.argv                            # guard training against the 05.08 verified-eval pids
+    import json as _json
+    gp = set(_json.load(open(f"{HERE}/split_verified.json"))["eval_pids"]) if VG else set()
+    _nb = lambda p: any(abs(p - g) <= 50 for g in gp)   # within the +/-50 window of a verified-eval frame
     frames = data_l2.load_frames()
-    trp = data_l2.load_split()                          # canonical split (split.json)
+    trp = data_l2.load_split()                          # split.json (l2) or split_verified.json (verified)
     te = [f for f in frames if f["pid"] not in trp]
     if mode == "mixed":
-        tr = [f for f in frames if f["pid"] in trp]
-        print(f"MIXED: {len(tr)} train / {len(te)} test frames (scene split shared with the voxel detectors)")
+        tr = [f for f in frames if f["pid"] in trp and not (VG and f["seq"] == "2026.05.08" and _nb(f["pid"]))]
+        print(f"MIXED [{dataset}]: {len(tr)} train / {len(te)} test frames (scene split shared with the voxel detectors)")
         z0 = ground_z(tr)
         print(f"ground z (lidar frame, rig constant): {z0}")
         heads = train(tr, z0)
-        out = f"{HERE}/camera_detr.pt"
+        out = f"{HERE}/checkpoints/camera_detr.pt" if dataset == "data_l2" else f"{HERE}/checkpoints/camera_detr_{dataset.replace('data_', '')}.pt"
+        if VG: out = out[:-3] + "_vg.pt"
     elif mode == "dayfull":
         stride = int(sys.argv[2]) if len(sys.argv) > 2 else 5
         z0 = load_nets()[1]                               # rig constant from the production checkpoint
@@ -344,7 +523,7 @@ if __name__ == "__main__":
         print(f"DAYFULL: {n} day frames (stride {stride}); held-out diagnostics on day_clean L2 test scenes")
         heads = train(gen, z0, epochs=300, total=n)
         te = [f for f in te if f["cls"] == "day_clean"]   # day-only model -> day-only diagnostics
-        out = f"{HERE}/camera_detr_dayfull.pt"
+        out = f"{HERE}/checkpoints/camera_detr_dayfull.pt"
     elif mode == "fullmix":
         # camera analog of the voxels' packextra: L2 train x3 (all conditions; glare/smoke live ONLY there)
         # + labelled day (stride 20) + labelled night (stride 30), clean native matching, NEW checkpoint.
@@ -357,9 +536,34 @@ if __name__ == "__main__":
         print(f"FULLMIX: {len(tr)}x3 L2 + {n8} day + {n11} night = {total} frames; "
               f"held-out diagnostics on ALL L2 test scenes")
         heads = train(itertools.chain(tr * 3, g8, g11), z0, epochs=300, total=total)
-        out = f"{HERE}/camera_detr_fullmix.pt"
+        out = f"{HERE}/checkpoints/camera_detr_fullmix.pt"
+    elif mode == "dayonly":
+        # L2-DAY-ONLY camera, matching the voxels' dayonly recipe: L2 day-clean x3 + the 05.08 day pack only
+        # (NO night). For the clean 3-modality x 3-path comparison on the verified held-out.
+        import itertools
+        tr = [f for f in frames if f["pid"] in trp and f["cls"] == "day_clean" and not (VG and _nb(f["pid"]))]
+        z0 = ground_z(tr)
+        g8, n8 = labeled_frames("2026.05.08", stride=20, extra_guard=gp)
+        total = 3 * len(tr) + n8
+        print(f"DAYONLY{' +vguard' if VG else ''}: {len(tr)}x3 L2 day-clean + {n8} day pack = {total} frames")
+        heads = train(itertools.chain(tr * 3, g8), z0, epochs=300, total=total)
+        te = [f for f in te if f["cls"] == "day_clean"]
+        out = f"{HERE}/checkpoints/camera_detr_l2day.pt"
+        if VG: out = out[:-3] + "_vg.pt"
+    elif mode == "bench":                                    # benchmark TRAIN split camera (stride-5 subset: DETR
+        import itertools                                      # forward is ~1 s/frame on CPU, so camera-only strides
+        scope = "day" if "day" in sys.argv else "mixed"      # day = 0508 clear ; mixed = 0508 day + 0511 night
+        seqs = ["2026.05.08"] if scope == "day" else ["2026.05.08", "2026.05.11"]
+        CAM_STRIDE = 5                                        # camera ONLY -- voxel detectors use full density
+        z0 = load_nets()[1]                                  # rig constant from the production checkpoint
+        gens = []; total = 0
+        for s in seqs:
+            g, n = labeled_frames(s, stride=CAM_STRIDE, read=("train",)); gens.append(g); total += n
+        print(f"BENCH-{scope}: {total} benchmark-train frames at camera-stride {CAM_STRIDE} (DETR extraction, then head fit)")
+        heads = train(itertools.chain(*gens), z0, epochs=100, total=total)
+        out = f"{HERE}/checkpoints/camera_bench_{scope}.pt"
     else:
-        raise SystemExit(f"unknown mode {mode!r}: use mixed|dayfull")
+        raise SystemExit(f"unknown mode {mode!r}: use mixed|dayfull|fullmix|dayonly|bench")
     torch.save({"heads": heads.state_dict(), "z0": z0}, out)
     print(f"saved {out}")
     # held-out diagnostics on the detector's own terms: candidate AUC, range error (-> ATE), extent error (-> ASE)
