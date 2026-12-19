@@ -31,19 +31,6 @@ flowchart LR
 
 <!-- (Static copy: `pipeline_diagram.svg`.) -->
 
-| stage | what it does | details |
-|---|---|---|
-| 1 · time sync | nearest-neighbor radar↔lidar frame matching, camera attached by timestamp | [src/README.md](src/README.md) |
-| 2 · calibration | camera↔lidar (range-view picks → PnP → ICP refine) and radar↔lidar extrinsics, with validation tools | [src/calibration/README.md](src/calibration/README.md) |
-| 3 · labeling + benchmark | YOLO 2D → lidar frustum-raised 3D boxes, manual editor, benchmark splits + standalone packs | [src/camera_projection/README.md](src/camera_projection/README.md) |
-| 4 · detectors | camera (frozen DETR + trained heads), lidar & radar (voxel center-heads), condition-balanced training | [src/fusion/late_fusion/README.md](src/fusion/late_fusion/README.md) |
-| 5 · fusion + selection | single/equal/learned-fusion ladder; cost-aware sensor-subset selection | [src/fusion/late_fusion/README.md](src/fusion/late_fusion/README.md), [src/fusion/rl_modality/README.md](src/fusion/rl_modality/README.md) |
-| 6 · spatial memory | per-window lidar odometry (deskew, keyframes), world-frame belief bank, radar-certified camera writes | [src/fusion/late_fusion/README.md](src/fusion/late_fusion/README.md) |
-| 7 · communication | encode object-memory beliefs to compact codes (16-bit explicit / learned channel codes), transmit over a lossy link, decode + merge at the receiver | [src/fusion/late_fusion/README.md](src/fusion/late_fusion/README.md) |
-
-Raw data lives in `data/` (never deleted), per-capture derived outputs in `res/`,
-dataset profiles in `datasets.json`, diagnostics and one-off builders in `dev/`.
-
 ---
 
 ## The pipeline, shown
@@ -150,3 +137,17 @@ then fuses those beliefs with its live camera/radar for detection:
   max range 25 m); polar→BEV convention is self-calibrated per sequence.
 - Camera `.bag` streaming from cloud-synced folders stalls — extract frames to local disk first.
 - cv2/GStreamer cannot write MP4 here — render JPGs, assemble with `ffmpeg`, write locally. -->
+
+
+| stage | what it does | details |
+|---|---|---|
+| 1 · time sync | nearest-neighbor radar↔lidar frame matching, camera attached by timestamp | [src/README.md](src/README.md) |
+| 2 · calibration | camera↔lidar (range-view picks → PnP → ICP refine) and radar↔lidar extrinsics, with validation tools | [src/calibration/README.md](src/calibration/README.md) |
+| 3 · labeling + benchmark | YOLO 2D → lidar frustum-raised 3D boxes, manual editor, benchmark splits + standalone packs | [src/camera_projection/README.md](src/camera_projection/README.md) |
+| 4 · detectors | camera (frozen DETR + trained heads), lidar & radar (voxel center-heads), condition-balanced training | [src/fusion/late_fusion/README.md](src/fusion/late_fusion/README.md) |
+| 5 · fusion + selection | single/equal/learned-fusion ladder; cost-aware sensor-subset selection | [src/fusion/late_fusion/README.md](src/fusion/late_fusion/README.md), [src/fusion/rl_modality/README.md](src/fusion/rl_modality/README.md) |
+| 6 · spatial memory | per-window lidar odometry (deskew, keyframes), world-frame belief bank, radar-certified camera writes | [src/fusion/late_fusion/README.md](src/fusion/late_fusion/README.md) |
+| 7 · communication | encode object-memory beliefs to compact codes (16-bit explicit / learned channel codes), transmit over a lossy link, decode + merge at the receiver | [src/fusion/late_fusion/README.md](src/fusion/late_fusion/README.md) |
+
+Raw data lives in `data/` (never deleted), per-capture derived outputs in `res/`,
+dataset profiles in `datasets.json`, diagnostics and one-off builders in `dev/`.
