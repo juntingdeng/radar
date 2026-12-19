@@ -19,7 +19,7 @@ flowchart LR
   DET[4 · three frozen detectors]
   FUSE[5 · late fusion + sensor selection]
   MEM[6 · temporal spatial memory]
-  COMM[7 · belief codec + lossy channel]
+  COMM[7 · communication]
 
   R --> SYNC
   L --> SYNC
@@ -29,7 +29,7 @@ flowchart LR
   CAL --> MEM
 ```
 
-(Static copy: `pipeline_diagram.svg`.)
+<!-- (Static copy: `pipeline_diagram.svg`.) -->
 
 | stage | what it does | details |
 |---|---|---|
@@ -39,7 +39,7 @@ flowchart LR
 | 4 · detectors | camera (frozen DETR + trained heads), lidar & radar (voxel center-heads), condition-balanced training | [src/fusion/late_fusion/README.md](src/fusion/late_fusion/README.md) |
 | 5 · fusion + selection | single/equal/learned-fusion ladder; cost-aware sensor-subset selection | [src/fusion/late_fusion/README.md](src/fusion/late_fusion/README.md), [src/fusion/rl_modality/README.md](src/fusion/rl_modality/README.md) |
 | 6 · spatial memory | per-window lidar odometry (deskew, keyframes), world-frame belief bank, radar-certified camera writes | [src/fusion/late_fusion/README.md](src/fusion/late_fusion/README.md) |
-| 7 · belief communication | 16-bit explicit beliefs; learned codes as noise-tolerant channel codes (BSC / 16-QAM / AWGN) | [src/fusion/late_fusion/README.md](src/fusion/late_fusion/README.md) |
+| 7 · communication | encode object-memory beliefs to compact codes (16-bit explicit / learned channel codes), transmit over a lossy link, decode + merge at the receiver | [src/fusion/late_fusion/README.md](src/fusion/late_fusion/README.md) |
 
 Raw data lives in `data/` (never deleted), per-capture derived outputs in `res/`,
 dataset profiles in `datasets.json`, diagnostics and one-off builders in `dev/`.
@@ -51,7 +51,7 @@ dataset profiles in `datasets.json`, diagnostics and one-off builders in `dev/`.
 ### The sensor platform
 
 The mobile rig carrying all three sensors (TI AWR2944 radar · Ouster OS-0-128 lidar · Intel
-RealSense D435 camera) — side and front views:
+RealSense D435 camera), side and front views:
 
 <p align="center">
   <img src="docs/img/platform_side.jpg" height="360" alt="sensor platform, side view">
@@ -64,31 +64,53 @@ RealSense D435 camera) — side and front views:
 A minute of the labeling run: YOLO detections on the camera (left), the same objects
 frustum-raised to oriented 3D boxes on the lidar BEV, and radar returns collected inside those
 boxes (right). The raised boxes land on the correct lidar clusters and radar returns only if
-time-sync *and* both extrinsics are right — so the labeling video doubles as a continuous
+time-sync *and* both extrinsics are right, so the labeling video doubles as a continuous
 end-to-end check of stages 1–3:
 
 <p align="center">
-  <img src="docs/img/labeling_clip.gif" height="256" alt="labeling run, 1-min clip">
+  <img src="docs/img/labeling_clip.gif" height="200" alt="labeling run, 1-min clip">
 </p>
 
-(Full video: `res/2026.05.08/17-34-27/label_video_prop_cam_s1.mp4`; single-frame example with
-prediction overlays: `docs/img/labeling_2d.jpg`.)
+<!-- (Full video: `res/2026.05.08/17-34-27/label_video_prop_cam_s1.mp4`; single-frame example with
+prediction overlays: `docs/img/labeling_2d.jpg`.) -->
+
+### Gaussian-splat reconstruction
+
+A Gaussian-splat reconstruction initialized from the survey lidar, fit to the camera images,
+re-renders the scene from the camera's pose, supplying depth at test time without a live lidar.
+Panels: real camera · gsplat RGB render · camera (D435) depth · gsplat depth.
+
+<p align="center">
+  <img src="docs/img/gs_twin.gif" height="200" alt="gaussian-splat twin: real | gsplat RGB | D435 depth | gsplat depth">
+</p>
 
 ### Fused BEV detection (stages 4–5)
 
-Benchmark scenes in BEV (cycling): raw lidar points (grey), GT (red dashed), per-sensor
-proposals (camera amber · lidar green · radar blue), fused output (teal, with scores):
+Each row is a condition (day, then glare); left to right: the **camera**, the **lidar
+BEV**, and the **radar BEV** (each sensor's own points in grey). Same key throughout: **green = GT,
+red = that modality's predictions** (confident operating point). The camera goes **blind under
+glare** (0 boxes); lidar and radar still fire, though the voxel/CFAR detectors over-propose on
+clutter, the precision gap the fusion stage then closes.
 
 <p align="center">
-  <img src="docs/img/fusion_bev.gif" height="256" alt="fused BEV scenes">
+  <img src="docs/img/combined_day.png" height="180" alt="day — camera · lidar BEV · radar BEV">
+<!-- </p>
+<p align="center"> -->
+&nbsp;&nbsp;
+  <img src="docs/img/combined_glare.png" height="180" alt="glare — camera · lidar BEV · radar BEV">
 </p>
+
+<!-- <p align="center">
+  <img src="docs/img/fusion_bev.gif" height="235" alt="fused BEV scenes, cycling">
+  &nbsp;&nbsp;<em>…and cycling through the benchmark.</em>
+</p> -->
 
 ### Temporal spatial memory on a moving window (stage 6)
 
 Per-window lidar odometry (point-to-line ICP + deskew through a 138° turn; landmark drift
 0.13 m) anchors a world-frame belief bank: detections are written in, and read back where the
 camera cannot see. The full window below: warm-up writes during the turn, then the camera
-wedge (orange) swings away while green memory diamonds hold the road it used to face — green
+wedge (orange) swings away while green memory diamonds hold the road it used to face, green
 rings mark blind GT recovered from memory up to 22 s after last sight. Two limited-FOV sensors
 + memory reach WORLD recall 0.74 vs 0.64 for a continuous 360° lidar:
 
@@ -98,18 +120,27 @@ rings mark blind GT recovered from memory up to 22 s after last sight. Two limit
   <img src="docs/img/temp_mem.gif" height="230" alt="memory window, full clip">
 </p>
 
-Source clips and stills: `win_*/odometry_viz/` (V7 odometry flipbook, M7/M8 memory flipbooks).
+<!-- Source clips and stills: `win_*/odometry_viz/` (V7 odometry flipbook, M7/M8 memory flipbooks). -->
 
-### Belief communication (stage 7)
+### Communication (stage 7)
 
-Bank entries serialize to **16 bits per object** with no metric loss; under noisy channels,
+<!-- Bank entries serialize to **16 bits per object** with no metric loss; under noisy channels,
 latent codes trained with the channel in the loop hold flat (BLIND 0.69–0.77) where
 explicit + Hamming cliffs (0.15–0.63) — tables and the full ablation in
-[src/fusion/late_fusion/README.md](src/fusion/late_fusion/README.md).
+[src/fusion/late_fusion/README.md](src/fusion/late_fusion/README.md). -->
+
+**Agent A** encodes each object-memory entry (position, size, class, confidence, age) to a compact
+code `z` and sends it over a **lossy link** (Wi-Fi/QAM, or simulated bit-flips/AWGN); **Agent B**
+decodes and **merges it into its own memory, gaining objects outside its current field of view**,
+then fuses those beliefs with its live camera/radar for detection:
+
+<p align="center">
+  <img src="docs/img/comm.png" height="230" alt="belief communication: Agent A encodes object memory → lossy channel → Agent B decodes, merges, and fuses with live sensors">
+</p>
 
 ---
 
-## Gotchas that cost real debugging time
+<!-- ## Gotchas that cost real debugging time
 
 - **Lidar pcap dropouts are hidden by the sequential scan index** — only timestamps reveal them
   (1.25–2.84 s gaps observed, truncated scans). Anything kinematic must use real Δt.
@@ -118,4 +149,4 @@ explicit + Hamming cliffs (0.15–0.63) — tables and the full ablation in
 - Radar range scale: bandwidth must use the ADC sampling window (`range_res ≈ 0.0489 m`,
   max range 25 m); polar→BEV convention is self-calibrated per sequence.
 - Camera `.bag` streaming from cloud-synced folders stalls — extract frames to local disk first.
-- cv2/GStreamer cannot write MP4 here — render JPGs, assemble with `ffmpeg`, write locally.
+- cv2/GStreamer cannot write MP4 here — render JPGs, assemble with `ffmpeg`, write locally. -->

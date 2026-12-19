@@ -57,3 +57,9 @@ code/sync/data/
 !code/sync/src/fusion/late_fusion/eval_artifacts/profile_fusion_fig.png
 !code/sync/src/fusion/late_fusion/eval_artifacts/radar_clutter_fig.png
 !code/sync/src/fusion/late_fusion/eval_artifacts/splat_target.png
+# re-include ONLY the images embedded (live) in the top-level README so they render on GitHub (last match wins) --
+!code/sync/docs/img/labeling_clip.gif
+!code/sync/docs/img/gs_twin.gif
+!code/sync/docs/img/combined_day.png
+!code/sync/docs/img/combined_glare.png
+!code/sync/docs/img/comm.png
